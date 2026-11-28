@@ -9,6 +9,12 @@ use crate::utils::{Scalar, word_size};
 pub trait MapKey {
     /// Returns the key's canonical little-endian representation.
     fn as_key_bytes(&self) -> Vec<u8>;
+
+    /// Looks up the same bytes as [`Self::as_key_bytes`] in `index`.
+    /// Callers must check the key stored at the returned position.
+    fn locate_in(&self, index: &PerfectHashView<'_>) -> Option<usize> {
+        index.locate(&self.as_key_bytes())
+    }
 }
 
 /// Decodes a typed value from an encoded message, array, or map field.
@@ -29,6 +35,11 @@ macro_rules! impl_map_key {
             impl MapKey for $ty {
                 fn as_key_bytes(&self) -> Vec<u8> {
                     self.to_le_bytes().to_vec()
+                }
+
+                #[inline(always)]
+                fn locate_in(&self, index: &PerfectHashView<'_>) -> Option<usize> {
+                    index.locate(&self.to_le_bytes())
                 }
             }
         )*
@@ -925,8 +936,7 @@ impl<'a> MapView<'a> {
     /// Looks up a scalar key using its canonical little-endian bytes.
     #[inline(always)]
     pub fn find_scalar<K: MapKey + Scalar + PartialEq>(self, key: K) -> Option<PairView<'a>> {
-        let key_bytes = key.as_key_bytes();
-        let pos = self.index.locate(&key_bytes)?;
+        let pos = key.locate_in(&self.index)?;
         let pair = self.pair(pos)?;
         if pair.key().scalar::<K>()? == key {
             Some(pair)

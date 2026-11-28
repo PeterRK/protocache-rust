@@ -286,9 +286,7 @@ pub fn compress_into(src: &[u8], out: &mut Vec<u8>) {
     let header_len = varint_len(src.len());
     let capacity = header_len + src.len() + src.len().div_ceil(14);
     out.clear();
-    if out.capacity() < capacity {
-        out.reserve(capacity - out.capacity());
-    }
+    out.reserve(capacity);
 
     let mut size = src.len();
     while (size & !0x7f) != 0 {
@@ -577,5 +575,16 @@ mod tests {
         decompress_into(&compressed, &mut restored).unwrap();
         assert_eq!(restored, src);
         assert_eq!(restored.capacity(), restored_capacity);
+    }
+
+    #[test]
+    fn compression_reserves_room_for_larger_inputs_when_reused() {
+        let mut out = compress(&[1; 48]);
+        let previous_capacity = out.capacity();
+        // The encoder reserves for the worst case even when the payload compresses well.
+        let larger = vec![0; previous_capacity];
+        compress_into(&larger, &mut out);
+        assert!(out.capacity() > previous_capacity);
+        assert_eq!(decompress(&out).unwrap(), larger);
     }
 }

@@ -35,6 +35,26 @@ fn invalid_map_header_is_rejected() {
 }
 
 #[test]
+fn scalar_map_keys_locate_using_their_canonical_bytes() {
+    use crate::{MapKey, PerfectHashView};
+
+    struct CustomKey;
+    impl MapKey for CustomKey {
+        fn as_key_bytes(&self) -> Vec<u8> {
+            b"custom key".to_vec()
+        }
+    }
+
+    let keys: [&dyn MapKey; 5] = [&i32::MIN, &u32::MAX, &i64::MIN, &u64::MAX, &CustomKey];
+    let bytes = keys.map(|key| key.as_key_bytes());
+    let (index, positions) = build_perfect_hash_index_with_positions(&bytes).unwrap();
+    let index = PerfectHashView::new(&index).unwrap();
+    for (key, position) in keys.into_iter().zip(positions) {
+        assert_eq!(key.locate_in(&index), Some(position));
+    }
+}
+
+#[test]
 fn detect_returns_precise_object_ranges() {
     let words = [0x0000_0100u32, 0x0069_6808u32];
     let root = MessageView::new(&words).unwrap();

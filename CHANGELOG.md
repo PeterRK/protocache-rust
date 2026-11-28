@@ -37,7 +37,14 @@ file. The project follows Semantic Versioning.
 - Repack folded inline array/map units wider than the selected cell instead of
   panicking in mutable encoding, including the internal map-pair path.
 - Clear reused decompression output on every reported decoding error.
+- Reserve enough output space when compressing a larger input into a reused
+  buffer.
 - Reject out-of-format dynamic field numbers before allocating field tables.
+
+### Performance
+
+- Remove the per-lookup heap allocation for built-in integer keys in
+  `MapView::find_scalar` and `ViewMap::find_scalar`.
 
 ### Maintenance
 
