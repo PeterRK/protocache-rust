@@ -102,7 +102,7 @@ impl<'a> PerfectHashView<'a> {
     }
 
     #[inline(always)]
-    fn locate_slots(&self, slots: [usize; 3]) -> Option<usize> {
+    pub(crate) fn locate_slots(&self, slots: [usize; 3]) -> Option<usize> {
         let m = bit2(self.bitmap, slots[0])?
             + bit2(self.bitmap, slots[1])?
             + bit2(self.bitmap, slots[2])?;

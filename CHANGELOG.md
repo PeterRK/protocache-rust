@@ -17,6 +17,12 @@ file. The project follows Semantic Versioning.
 
 ### Fixed
 
+- Bound clean nested message copies during mutable writeback for regenerated
+  bindings, including array elements and map values.
+- Serialize a new message with only deprecated fields as the empty message.
+- Generate callable accessors for Rust keyword fields and associated constants
+  for protobuf enum aliases.
+
 - Preserve absolute protobuf type references, resolve relative references from
   the nearest scope, and retain self-referential symbols during registration.
   Descriptor lookup accepts fully qualified names with or without a leading dot.
@@ -42,6 +48,9 @@ file. The project follows Semantic Versioning.
 - Reject out-of-format dynamic field numbers before allocating field tables.
 
 ### Performance
+
+- Reuse the successful perfect-hash graph's slots to compute map positions,
+  saving a second hash of each key during serialization.
 
 - Remove the per-lookup heap allocation for built-in integer keys in
   `MapView::find_scalar` and `ViewMap::find_scalar`.

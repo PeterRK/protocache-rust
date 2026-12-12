@@ -523,16 +523,58 @@ fn extra_module_name(file: &str) -> String {
     name
 }
 
+fn rust_member_name<'a>(name: &str, siblings: impl Iterator<Item = &'a str>) -> String {
+    match name {
+        // These path keywords cannot be written as raw identifiers.
+        "self" | "Self" | "super" | "crate" | "_" => {
+            let occupied: HashSet<_> = siblings.collect();
+            let mut candidate = format!("{name}_");
+            while occupied.contains(candidate.as_str()) {
+                candidate.push('_');
+            }
+            candidate
+        }
+        "as" | "async" | "await" | "break" | "const" | "continue" | "dyn" | "else" | "enum"
+        | "extern" | "false" | "fn" | "for" | "if" | "impl" | "in" | "let" | "loop" | "match"
+        | "mod" | "move" | "mut" | "pub" | "ref" | "return" | "static" | "struct" | "trait"
+        | "true" | "type" | "unsafe" | "use" | "where" | "while" | "abstract" | "become"
+        | "box" | "do" | "final" | "gen" | "macro" | "override" | "priv" | "try" | "typeof"
+        | "unsized" | "virtual" | "yield" => {
+            format!("r#{name}")
+        }
+        _ => name.to_owned(),
+    }
+}
+
 fn generate_enum(out: &mut String, item: &EnumDescriptorProto, rust_name: &str, indent: usize) {
     let pad = "    ".repeat(indent);
     writeln!(out, "{pad}#[derive(Clone, Copy, Debug, Eq, PartialEq)]").unwrap();
     writeln!(out, "{pad}#[allow(non_camel_case_types)]").unwrap();
     writeln!(out, "{pad}#[repr(i32)]").unwrap();
     writeln!(out, "{pad}pub enum {rust_name} {{").unwrap();
+    let mut primary = HashMap::new();
+    let mut aliases = Vec::new();
     for value in &item.value {
-        writeln!(out, "{pad}    {} = {},", value.name(), value.number()).unwrap();
+        let name = rust_member_name(value.name(), item.value.iter().map(|v| v.name()));
+        match primary.entry(value.number()) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                writeln!(out, "{pad}    {name} = {},", value.number()).unwrap();
+                entry.insert(name);
+            }
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                aliases.push((name, entry.get().clone()));
+            }
+        }
     }
     writeln!(out, "{pad}}}\n").unwrap();
+    if !aliases.is_empty() {
+        writeln!(out, "{pad}#[allow(non_upper_case_globals)]").unwrap();
+        writeln!(out, "{pad}impl {rust_name} {{").unwrap();
+        for (alias, variant) in aliases {
+            writeln!(out, "{pad}    pub const {alias}: Self = Self::{variant};").unwrap();
+        }
+        writeln!(out, "{pad}}}\n").unwrap();
+    }
 }
 
 fn generate_message(
@@ -784,7 +826,7 @@ fn generate_regular_message(
     }
     out.push('\n');
     for field in fields.values() {
-        generate_getter(out, registry, field, indent)?;
+        generate_getter(out, registry, message, field, indent)?;
     }
     writeln!(out, "{pad}}}\n").unwrap();
     writeln!(out, "{pad}impl<'a> FieldDecode<'a> for {rust_name}<'a> {{").unwrap();
@@ -833,6 +875,22 @@ fn generate_mutable_message(
     writeln!(out, "{pad}}}\n").unwrap();
 
     writeln!(out, "{pad}impl<'a> {mutable_name}<'a> {{").unwrap();
+    let mut object_ids_name = String::from("__OBJECT_IDS");
+    if fields.values().any(|f| f.r#type() == Type::Message) {
+        while fields.values().any(|f| f.name() == object_ids_name) {
+            object_ids_name.push('_');
+        }
+        let ids: Vec<_> = fields
+            .values()
+            .filter(|f| field_needs_detect(f, registry))
+            .map(|f| f.number() - 1)
+            .collect();
+        writeln!(
+            out,
+            "{pad}    const {object_ids_name}: &'static [usize] = &{ids:?};"
+        )
+        .unwrap();
+    }
     writeln!(out, "{pad}    pub fn New() -> Self {{ Self::default() }}").unwrap();
     writeln!(
         out,
@@ -841,6 +899,7 @@ fn generate_mutable_message(
     .unwrap();
     writeln!(out, "{pad}        Some(Self {{ __view__: MutableMessage::from_words(words)?, ..Self::default() }})").unwrap();
     writeln!(out, "{pad}    }}").unwrap();
+    writeln!(out, "{pad}    /// Reports field presence in the original source. Reload the serialized words to observe edits.").unwrap();
     writeln!(
         out,
         "{pad}    pub fn HasField(&self, id: usize) -> bool {{ self.__view__.has_field(id) }}"
@@ -902,7 +961,15 @@ fn generate_mutable_message(
     writeln!(out, "{pad}    }}").unwrap();
 
     for field in fields.values() {
-        generate_mutable_getter(out, registry, field, indent, &readonly_name)?;
+        generate_mutable_getter(
+            out,
+            registry,
+            message,
+            field,
+            indent,
+            &readonly_name,
+            &object_ids_name,
+        )?;
     }
     writeln!(out, "{pad}}}\n").unwrap();
 
@@ -911,6 +978,7 @@ fn generate_mutable_message(
         "{pad}impl<'a> MutableField<'a> for {mutable_name}<'a> {{"
     )
     .unwrap();
+    writeln!(out, "{pad}    const BORROWS_OBJECT: bool = true;").unwrap();
     writeln!(
         out,
         "{pad}    fn decode(field: FieldView<'a>) -> Option<Self> {{"
@@ -958,12 +1026,14 @@ fn generate_mutable_message(
 fn generate_mutable_getter(
     out: &mut String,
     registry: &Context<'_, '_>,
+    message: &DescriptorProto,
     field: &FieldDescriptorProto,
     indent: usize,
     readonly_name: &str,
+    object_ids_name: &str,
 ) -> Result<(), String> {
     let pad = "    ".repeat(indent);
-    let name = field.name();
+    let name = rust_member_name(field.name(), message.field.iter().map(|f| f.name()));
     let field_id = field_const_name(field);
     writeln!(
         out,
@@ -971,24 +1041,20 @@ fn generate_mutable_getter(
         mutable_getter_return_type(field, registry)?
     )
     .unwrap();
-    if field.label() != Label::Repeated
-        && field.r#type() == Type::Message
-        && !is_map_field(field, registry)
-    {
-        writeln!(
-            out,
-            "{pad}        self.__view__.get_field({readonly_name}::{field_id}, &mut self._{}).get_mut()",
-            name,
+    let storage = field.name();
+    let access = if field.r#type() == Type::Message {
+        format!(
+            "get_object_field({readonly_name}::{field_id}, &mut self._{storage}, Self::{object_ids_name})"
         )
-        .unwrap();
     } else {
-        writeln!(
-            out,
-            "{pad}        self.__view__.get_field({readonly_name}::{field_id}, &mut self._{})",
-            name
-        )
-        .unwrap();
-    }
+        format!("get_field({readonly_name}::{field_id}, &mut self._{storage})")
+    };
+    let suffix = if field.label() != Label::Repeated && field.r#type() == Type::Message {
+        ".get_mut()"
+    } else {
+        ""
+    };
+    writeln!(out, "{pad}        self.__view__.{access}{suffix}").unwrap();
     writeln!(out, "{pad}    }}\n").unwrap();
     Ok(())
 }
@@ -1259,11 +1325,12 @@ fn mutable_value_type(
 fn generate_getter(
     out: &mut String,
     registry: &Context<'_, '_>,
+    message: &DescriptorProto,
     field: &FieldDescriptorProto,
     indent: usize,
 ) -> Result<(), String> {
     let pad = "    ".repeat(indent);
-    let name = field.name();
+    let name = rust_member_name(field.name(), message.field.iter().map(|f| f.name()));
     let field_id = field_const_name(field);
 
     if is_map_field(field, registry) {

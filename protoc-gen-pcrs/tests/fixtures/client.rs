@@ -17,7 +17,93 @@ mod bindings {
 use bindings::*;
 use protocache_core::{Buffer, MutableField};
 
+fn check_nested_writeback(count: usize) {
+    let mut source = NewEnvelopeMutable::New();
+    let mut child = NewChildMutable::New();
+    *child.value() = 7;
+    *child.extra() = "stored by a newer schema".into();
+    *source.child() = child.clone();
+    for i in 0..count {
+        // Exercise inline cells as well as referenced messages and string keys.
+        let mut item = if i % 3 == 0 {
+            NewChildMutable::New()
+        } else {
+            child.clone()
+        };
+        *item.value() = i as i32 + 1;
+        source.children().push(item.clone());
+        source
+            .objects()
+            .insert(format!("long map key number {i}"), item);
+    }
+    *source.trailer() = "sibling stored after the map".into();
+    *source.scalar() = 19; // Low bits resemble a wire offset.
+    let words = source.SerializeWords().unwrap();
+    let mut old = OldEnvelopeMutable::FromWords(&words).unwrap();
+    assert_eq!(old.SerializeWords().unwrap(), words);
+    let _ = old.child();
+    assert_eq!(old.children().len(), count);
+    assert_eq!(old.objects().len(), count);
+    let encoded = old.SerializeWords().unwrap();
+    assert_eq!(encoded.len(), words.len());
+    let view = app::inner::NewEnvelope::FromWords(&encoded).unwrap();
+    assert_eq!(
+        view.child().unwrap().extra(),
+        Some("stored by a newer schema")
+    );
+    assert_eq!(view.scalar(), 19);
+    assert_eq!(view.trailer(), Some("sibling stored after the map"));
+    for i in 0..count {
+        let key = format!("long map key number {i}");
+        let array_item = view.children().unwrap().get(i).unwrap();
+        let map_item = view.objects().unwrap().find_str(&key).unwrap().1;
+        for item in [array_item, map_item] {
+            assert_eq!(item.value(), i as i32 + 1);
+            assert_eq!(
+                item.extra(),
+                (i % 3 != 0).then_some("stored by a newer schema")
+            );
+        }
+    }
+}
+
 fn main() {
+    for count in [1, 4, 16, 64, 128] {
+        check_nested_writeback(count);
+    }
+    let mut keywords = KeywordsMutable::New();
+    *keywords.r#type() = "value".into();
+    *keywords.self_() = 5;
+    *keywords.r#gen() = 9;
+    let id = app::inner::Keywords::TYPE_FIELD_ID;
+    assert!(!keywords.HasField(id));
+    let words = keywords.SerializeWords().unwrap();
+    let view = app::inner::Keywords::FromWords(&words).unwrap();
+    assert!(view.HasField(id));
+    assert_eq!(
+        (view.r#type(), view.self_(), view.r#gen()),
+        (Some("value"), 5, 9)
+    );
+    let mut restored = KeywordsMutable::FromWords(&words).unwrap();
+    restored.r#type().clear();
+    assert!(restored.HasField(id));
+    let words = restored.SerializeWords().unwrap();
+    assert!(
+        !app::inner::Keywords::FromWords(&words)
+            .unwrap()
+            .HasField(id)
+    );
+    assert_eq!(app::inner::Synonym::OTHER, app::inner::Synonym::FIRST);
+    assert_eq!(app::inner::Synonym::OTHER as i32, -1);
+    assert_eq!(RetiredMutable::New().SerializeWords().unwrap(), [0]);
+    assert_eq!(
+        RetiredMutable::FromWords(&[0])
+            .unwrap()
+            .SerializeWords()
+            .unwrap(),
+        [0]
+    );
+
     let _ = PlainMutable_2::New();
     let _ = FieldView_2Mutable::New();
     let mut root = RootMutable::New();

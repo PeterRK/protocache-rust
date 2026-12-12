@@ -90,6 +90,9 @@ pub enum MutableMapKeyKind {
 /// This trait is primarily implemented by generated bindings. Application code
 /// normally interacts with the generated field accessors instead.
 pub trait MutableField<'a>: Clone + Default {
+    /// Whether decoding can retain the source words of a nested object.
+    const BORROWS_OBJECT: bool = false;
+
     fn decode(field: FieldView<'a>) -> Option<Self>;
     fn detect(field: FieldView<'a>) -> Option<&'a [u32]>;
     fn folds_when_present() -> bool
@@ -123,8 +126,17 @@ pub trait MutableArrayElement<'a>: MutableField<'a> {
     fn decode_array(words: &'a [u32]) -> Option<Vec<Self>> {
         let array = ArrayView::new(words)?;
         let mut values = Vec::with_capacity(array.len());
-        for item in array.iter() {
-            values.push(Self::decode(item)?);
+        if Self::BORROWS_OBJECT {
+            let mut next = 0;
+            for index in (0..array.len()).rev() {
+                let item = array.field(index)?.bound_object(&mut next)?;
+                values.push(Self::decode(item)?);
+            }
+            values.reverse();
+        } else {
+            for item in array.iter() {
+                values.push(Self::decode(item)?);
+            }
         }
         Some(values)
     }
@@ -449,8 +461,22 @@ impl<'a, K: MutableMapKey<'a>, V: MutableField<'a>> MutableMap<'a, K, V> {
     pub fn from_words(words: &'a [u32]) -> Option<Self> {
         let map = MapView::new(words)?;
         let mut entries = HashMap::with_capacity(map.len());
-        for pair in map.iter() {
-            entries.insert(K::decode_key(pair.key())?, V::decode(pair.value())?);
+        if V::BORROWS_OBJECT {
+            let mut next = 0;
+            for index in (0..map.len()).rev() {
+                let pair = map.pair(index)?;
+                let value = pair.value().bound_object(&mut next)?;
+                if matches!(K::key_kind(), MutableMapKeyKind::String)
+                    && let Some(start) = pair.key().payload_tail_len()
+                {
+                    next = start;
+                }
+                entries.insert(K::decode_key(pair.key())?, V::decode(value)?);
+            }
+        } else {
+            for pair in map.iter() {
+                entries.insert(K::decode_key(pair.key())?, V::decode(pair.value())?);
+            }
         }
         Some(Self {
             entries,
@@ -575,7 +601,7 @@ impl<'a, const N: usize, const WORDS: usize> MutableMessage<'a, N, WORDS> {
     }
 
     #[inline(always)]
-    /// Returns whether a field exists in the source message or has been set.
+    /// Returns field presence in the original source. Edits are reflected after serialization and reloading.
     pub fn has_field(&self, id: usize) -> bool {
         self.field(id).is_some()
     }
@@ -603,11 +629,51 @@ impl<'a, const N: usize, const WORDS: usize> MutableMessage<'a, N, WORDS> {
 
     /// Lazily decodes a field into its generated storage slot.
     pub fn get_field<'b, T: MutableField<'a>>(&mut self, id: usize, slot: &'b mut T) -> &'b mut T {
+        self.get_field_with(id, slot, |view| view.field(id))
+    }
+
+    /// Decodes a nested object within the bounds of its sibling payloads.
+    /// `object_ids` lists the schema fields which can contain object offsets.
+    pub fn get_object_field<'b, T: MutableField<'a>>(
+        &mut self,
+        id: usize,
+        slot: &'b mut T,
+        object_ids: &[usize],
+    ) -> &'b mut T {
+        if !T::BORROWS_OBJECT {
+            return self.get_field(id, slot);
+        }
+        self.get_field_with(id, slot, |view| {
+            let field = view.field(id)?;
+            let mut next = 0;
+            if let Some(start) = field.payload_tail_len() {
+                next = object_ids
+                    .iter()
+                    .filter_map(|&i| view.field(i)?.payload_tail_len())
+                    .filter(|&sibling| sibling < start)
+                    .max()
+                    .unwrap_or(0);
+            }
+            field.bound_object(&mut next)
+        })
+    }
+
+    fn get_field_with<'b, T: MutableField<'a>>(
+        &mut self,
+        id: usize,
+        slot: &'b mut T,
+        select: impl FnOnce(MessageView<'a>) -> Option<FieldView<'a>>,
+    ) -> &'b mut T {
         if !self.was_accessed(id) {
             let word = id / 64;
             let bit = id % 64;
             self.accessed[word] |= 1u64 << bit;
-            *slot = self.field(id).and_then(T::decode).unwrap_or_default();
+            *slot = self
+                .words
+                .and_then(MessageView::new)
+                .and_then(select)
+                .and_then(T::decode)
+                .unwrap_or_default();
         }
         slot
     }
@@ -922,6 +988,8 @@ impl<'a> MutableField<'a> for Vec<u8> {
 impl<'a> MutableArrayElement<'a> for Vec<u8> {}
 
 impl<'a, T: MutableArrayElement<'a>> MutableField<'a> for MutableArray<'a, T> {
+    const BORROWS_OBJECT: bool = T::BORROWS_OBJECT;
+
     fn decode(field: FieldView<'a>) -> Option<Self> {
         Self::from_words(field.object_words()?)
     }
@@ -952,6 +1020,8 @@ impl<'a, T: MutableArrayElement<'a>> MutableField<'a> for MutableArray<'a, T> {
 }
 
 impl<'a, K: MutableMapKey<'a>, V: MutableField<'a>> MutableField<'a> for MutableMap<'a, K, V> {
+    const BORROWS_OBJECT: bool = V::BORROWS_OBJECT;
+
     fn decode(field: FieldView<'a>) -> Option<Self> {
         Self::from_words(field.object_words()?)
     }
@@ -1001,6 +1071,8 @@ impl<'a, K: MutableMapKey<'a>, V: MutableField<'a>> MutableArrayElement<'a>
 }
 
 impl<'a, T: MutableField<'a>> MutableField<'a> for Box<T> {
+    const BORROWS_OBJECT: bool = T::BORROWS_OBJECT;
+
     fn decode(field: FieldView<'a>) -> Option<Self> {
         Some(Box::new(T::decode(field)?))
     }
@@ -1049,6 +1121,8 @@ impl<T: Default> LazyMessage<T> {
 }
 
 impl<'a, T: MutableField<'a>> MutableField<'a> for LazyMessage<T> {
+    const BORROWS_OBJECT: bool = T::BORROWS_OBJECT;
+
     fn decode(field: FieldView<'a>) -> Option<Self> {
         Some(Self {
             value: Some(Box::new(T::decode(field)?)),

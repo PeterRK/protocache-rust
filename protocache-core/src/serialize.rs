@@ -461,8 +461,8 @@ pub fn build_perfect_hash_index_with_positions<K: AsRef<[u8]>>(
 
     let view = PerfectHashView::new(&out).ok()?;
     let mut positions = Vec::with_capacity(keys.len());
-    for key in keys.iter() {
-        positions.push(view.locate(key.as_ref())?);
+    for edge in &edges {
+        positions.push(view.locate_slots(edge.slots)?);
     }
 
     Some((out, positions))
@@ -551,9 +551,6 @@ pub fn serialize_str(value: &str, buffer: &mut Buffer) -> Option<Unit> {
 /// Encodes message fields, restricting referenced segments to data written
 /// since the caller-provided `last` buffer length.
 pub fn serialize_message_at(fields: &mut [Unit], buffer: &mut Buffer, last: usize) -> Option<Unit> {
-    if fields.is_empty() {
-        return None;
-    }
     let used_len = fields
         .iter()
         .rposition(|unit| !unit.is_empty())
@@ -1077,18 +1074,18 @@ mod tests {
 
     #[test]
     fn index_builder_matches_reader_expectations() {
-        let keys = vec![b"abc-1".to_vec(), b"abc-2".to_vec(), b"abc-4".to_vec()];
-        let index = build_perfect_hash_index(&keys).unwrap();
-        let mut seen = std::collections::BTreeSet::new();
-        for key in &keys {
-            seen.insert(
-                crate::PerfectHashView::new(&index)
-                    .unwrap()
-                    .locate(key)
-                    .unwrap(),
-            );
+        for len in [0, 1, 2, 24, 25, 255, 256, 65_535, 65_536] {
+            let keys: Vec<_> = (0..len as u64).map(u64::to_le_bytes).collect();
+            let (index, positions) = build_perfect_hash_index_with_positions(&keys).unwrap();
+            let view = crate::PerfectHashView::new(&index).unwrap();
+            assert_eq!(positions.len(), len);
+            let mut seen = vec![false; len];
+            for (key, position) in keys.iter().zip(positions) {
+                assert_eq!(view.locate(key), Some(position));
+                assert!(!seen[position]);
+                seen[position] = true;
+            }
         }
-        assert_eq!(seen.len(), keys.len());
     }
 
     #[test]

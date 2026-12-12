@@ -214,6 +214,34 @@ impl<'a> FieldView<'a> {
         }
     }
 
+    // Distance from the referenced payload start to the enclosing slice's end.
+    // Only inspect cells whose schema says they store objects. Scalar bits may
+    // look exactly like an offset.
+    pub(crate) fn payload_tail_len(self) -> Option<usize> {
+        let first = *self.tail.first()?;
+        if first & 3 != 3 {
+            return None;
+        }
+        self.tail.len().checked_sub((first >> 2) as usize)
+    }
+
+    // Containers write referenced objects consecutively. When visiting cells in
+    // reverse, the previous payload start is the exclusive end of this one.
+    // Inline cells are self-contained, including any cell padding.
+    pub(crate) fn bound_object(self, next: &mut usize) -> Option<Self> {
+        let len = if let Some(start) = self.payload_tail_len() {
+            let end = if *next < start { *next } else { 0 };
+            *next = start;
+            self.tail.len() - end
+        } else {
+            self.width
+        };
+        Some(Self {
+            tail: self.tail.get(..len)?,
+            ..self
+        })
+    }
+
     #[inline(always)]
     pub fn expect_object_words(self) -> &'a [u32] {
         let first = self.tail[0];

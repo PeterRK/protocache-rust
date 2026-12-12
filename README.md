@@ -9,8 +9,8 @@ Rust implementation of ProtoCache, including the core runtime, mutable APIs, sch
 
 ## Release Status
 
-This checkout prepares the `1.0.0` release. Publication is tracked in
-[RELEASE.md](https://github.com/PeterRK/protocache-rust/blob/main/RELEASE.md).
+This checkout prepares the `1.0.0` release. See the [changelog](CHANGELOG.md)
+for the changes in this version.
 
 The `1.x` series commits to source compatibility for the public Rust APIs on
 supported targets. Breaking public API changes require a new major version.
@@ -187,7 +187,10 @@ preserved when unique; conflicting names use enclosing protobuf names joined
 with underscores and, if necessary, a numeric suffix. Generate related schemas
 together so their naming decisions are consistent. Singular mutable message
 fields are materialized on access, allowing self-references and mutual recursion
-without constructing an infinite default object graph. Regenerate affected
+without constructing an infinite default object graph. Mutable writeback bounds
+clean nested message copies to the available sibling payload boundaries. Rust
+keyword fields use raw identifiers such as `r#type`. Path keywords such as `self`
+use a trailing underscore. Enum aliases are associated constants. Regenerate affected
 bindings to obtain these generator fixes; existing bindings retain runtime
 source compatibility.
 
@@ -265,6 +268,8 @@ Most users should not need to work with descriptor wiring or dynamic reflection 
   may mean missing or malformed data; `expect_*` accessors panic on failure.
   Raw message/array/map `detect` methods cover headers and cells; use generated
   typed detection for recursively referenced payloads.
+- Mutable `HasField(id)` reports presence in the original source. To check the
+  effect of setting or clearing a field, read the serialized message.
 - Mutable access conservatively marks containers dirty. Serialization does not
   reset that state. Dirty queries report container state; generated serialization
   reuses source words only for fields that have not been accessed through mutable
