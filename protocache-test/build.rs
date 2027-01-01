@@ -66,23 +66,16 @@ fn main() {
 
     let prost_proto = out_dir.join("test-prost.proto");
     let pcrs_proto = out_dir.join("test-pcrs.proto");
-    let mut prost_source = fs::read_to_string(&test_proto).unwrap();
-    prost_source = prost_source.replace("repeated float _ = 1;", "repeated float values = 1;");
-    prost_source = prost_source.replace("repeated Vec1D _ = 1;", "repeated Vec1D values = 1;");
-    prost_source =
-        prost_source.replace("map<string,Array> _ = 1;", "map<string,Array> entries = 1;");
-    prost_source = prost_source.replace(
+    let pcrs_source = fs::read_to_string(&test_proto).unwrap().replace(
         "\tArrMap arrays = 30;\n}",
         "\tArrMap arrays = 30;\n\trepeated Mode modev = 32;\n}",
     );
+    fs::write(&pcrs_proto, &pcrs_source).unwrap();
+    let prost_source = pcrs_source
+        .replace("repeated float _ = 1;", "repeated float values = 1;")
+        .replace("repeated Vec1D _ = 1;", "repeated Vec1D values = 1;")
+        .replace("map<string,Array> _ = 1;", "map<string,Array> entries = 1;");
     fs::write(&prost_proto, prost_source).unwrap();
-
-    let mut pcrs_source = fs::read_to_string(&test_proto).unwrap();
-    pcrs_source = pcrs_source.replace(
-        "\tArrMap arrays = 30;\n}",
-        "\tArrMap arrays = 30;\n\trepeated Mode modev = 32;\n}",
-    );
-    fs::write(&pcrs_proto, pcrs_source).unwrap();
 
     prost_build::Config::new()
         .out_dir(&out_dir)

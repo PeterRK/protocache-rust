@@ -6,6 +6,7 @@
     unused_variables
 )]
 // Inclusion under an arbitrary parent module also checks relative type paths.
+#[cfg(not(feature = "bundle"))]
 mod bindings {
     include!("shared.pc.rs");
     include!("global.pc.rs");
@@ -13,6 +14,10 @@ mod bindings {
     include!("shared.pc-ex.rs");
     include!("global.pc-ex.rs");
     include!("names.pc-ex.rs");
+}
+#[cfg(feature = "bundle")]
+mod bindings {
+    include!("pcrs-mod.rs");
 }
 use bindings::*;
 use protocache_core::{Buffer, MutableField};
@@ -183,7 +188,39 @@ fn check_legacy_payload_order() {
     }
 }
 
+#[cfg(not(feature = "bundle"))]
 fn main() {
+    check_roundtrip();
+}
+
+#[cfg(feature = "bundle")]
+fn main() {
+    check_roundtrip();
+    let mut peer = PeerMutable::New();
+    *peer.root().child().name() = "same package".into();
+    let words = peer.SerializeWords().unwrap();
+    assert_eq!(
+        app::inner::Peer::FromWords(&words)
+            .unwrap()
+            .root()
+            .unwrap()
+            .child()
+            .unwrap()
+            .name(),
+        Some("same package")
+    );
+
+    let mut other = OtherMutable::New();
+    *other.local().value() = 71;
+    let words = other.SerializeWords().unwrap();
+    let local: app::inner::Common<'_> = app::r#type::self_::Other::FromWords(&words)
+        .unwrap()
+        .local()
+        .unwrap();
+    assert_eq!(local.value(), 71);
+}
+
+fn check_roundtrip() {
     let mut branch = BranchMutable::New();
     let mut leaf = BranchMutable::New();
     *leaf.value() = 42;

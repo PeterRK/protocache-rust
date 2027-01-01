@@ -88,8 +88,8 @@ file. The project follows Semantic Versioning.
   reuse and prost entry-point checks. Add pure Rust nested-container and
   encoding/error-boundary regressions.
 - Add larger synthetic array/map benchmark inputs and black-box input/output
-  handling. The dynamic in-place optimization candidates were not retained;
-  this release makes no claim of a serialization speedup.
+  handling. Experiments with in-place dynamic array and map encoding showed
+  inconsistent gains and were dropped.
 - Correct raw `detect`, Buffer initialization, descriptor pairing, and failure
   state documentation. Document the `1.x` source compatibility policy.
 

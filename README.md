@@ -10,13 +10,7 @@ Rust implementation of ProtoCache, including the core runtime, mutable APIs, sch
 ## Release Status
 
 This checkout prepares the `1.0.0` release. See the [changelog](CHANGELOG.md)
-for the changes in this version.
-
-The `1.x` series commits to source compatibility for the public Rust APIs on
-supported targets. Breaking public API changes require a new major version.
-The supported deployment model uses trusted ProtoCache data on 64-bit targets;
-production-level hostile-input fuzzing and Miri coverage remain outside the
-current validation scope. See the compatibility contract below.
+and [1.x compatibility contract](#1x-compatibility-contract).
 
 ## Overview
 
@@ -27,7 +21,7 @@ The workspace is organized into four crates:
 | `protocache-core` | Protobuf-free runtime for zero-copy reads, mutable access, encoding, hashing, compression, and perfect-hash utilities |
 | `protocache-extension` | Descriptor handling, reflection, protobuf/prost bridging, schema-aware helpers, and optional native `.proto` parsing |
 | `protoc-gen-pcrs` | `protoc` plugin that generates typed Rust APIs |
-| `protocache-test` | Compatibility tests and the local benchmark harness |
+| `protocache-test` | Unpublished compatibility tests and local benchmark harness, including optional FlatBuffers and Fory comparisons |
 
 The portable schema subset is documented in the upstream
 [schema reference](https://github.com/PeterRK/ProtoCache/blob/main/schema.md),
@@ -65,7 +59,7 @@ protocache-extension = "1.0.0"
 
 The primary Rust-facing API layers are:
 
-- `protocache_core::runtime` for zero-copy read access
+- `protocache_core::runtime::MessageView` for zero-copy message access
 - `protocache_core::mutable` for mutable message, map, and array APIs
 - `protocache_core::encoding` for low-level buffer and encoding primitives
 - `protocache_extension::{reflection, utils}` for schema-aware and protobuf-facing workflows
@@ -121,8 +115,9 @@ cargo build -p protocache-extension --features native-proto
 The `native-proto` feature currently supports Unix targets and requires a C++17
 compiler (`CXX` may override `c++`), `ar`, and development installations of
 `libprotoc` and `libprotobuf` (on Ubuntu, install `libprotoc-dev` and
-`libprotobuf-dev`). The `protocache-test` harness enables this feature because
-its compatibility tests parse fixture schemas.
+`libprotobuf-dev`). The bridge links dynamically to those libraries and the
+platform C++ runtime. The test harness enables this feature for fixture schema
+parsing and also uses `protoc` to compile schemas.
 
 The Protobuf and ProtoCache benchmark binaries (`test.pb` and `test.pc`) are
 derived at build time from `test.proto` and `test.json`. The FlatBuffers binary
@@ -197,18 +192,11 @@ mod schema {
 }
 ```
 
-With `extra`, the combined entry includes mutable bindings as well. Mutable
-types remain available at the inclusion scope. Existing generated names are
-preserved when unique; conflicting names use enclosing protobuf names joined
-with underscores and, if necessary, a numeric suffix. Generate related schemas
-together so their naming decisions are consistent. Singular mutable message
-fields are materialized on access, allowing self-references and mutual recursion
-without constructing an infinite default object graph. Mutable writeback bounds
-clean nested message copies to the available sibling payload boundaries. Rust
-keyword fields use raw identifiers such as `r#type`. Path keywords such as `self`
-use a trailing underscore. Enum aliases are associated constants. Regenerate affected
-bindings to obtain these generator fixes; existing bindings retain runtime
-source compatibility.
+With `extra`, mutable types are available at the inclusion scope. Name
+collisions can add enclosing protobuf names or a numeric suffix. Rust keyword
+fields use raw identifiers such as `r#type`, and path keywords such as `self`
+use a trailing underscore. Enum aliases are associated constants. Singular
+mutable message fields are materialized on access to support recursive types.
 
 Workspace tests use the checked-in bindings by default to cover compatibility.
 To compile and test fresh bindings without modifying those snapshots:
@@ -218,58 +206,15 @@ cargo build -p protoc-gen-pcrs
 PROTOC_GEN_PCRS="$PWD/target/debug/protoc-gen-pcrs" cargo test -p protocache-test
 ```
 
-All generated build artifacts go to Cargo's `OUT_DIR`. To explicitly refresh
-the checked-in test bindings, run `python3 scripts/regenerate-test-bindings.py`;
-add `--check` to report differences without writing them. New object-array
-bindings use the runtime's default trait implementations; older bindings remain
-supported.
-
-## Supported Platforms
-
-The core runtime, extension, and code generator officially support 64-bit Rust
-targets. 32-bit targets are not tested and are outside the compatibility
-guarantee. The optional `native-proto` feature is additionally limited to Unix
-targets.
-
-## Dependency Boundary
-
-The core runtime, code generator, and default `protocache-extension` build use
-Rust workspace crates and published Rust dependencies. Fixture reuse in tests
-and benchmarks is data reuse, not a runtime code dependency.
-
-Native `.proto` parsing is an explicit exception: enabling
-`protocache-extension/native-proto` compiles `src/proto_bridge.cc` and dynamically
-links `libprotoc`, `libprotobuf`, and the platform C++ runtime. Additional
-developer workflows use external tools:
-
-- `protoc` for code generation and descriptor-set workflows
-- `flatc` and `foryc` for their optional local benchmark cases
-
-## Notes
-
-For most integrations:
-
-- start read-only access from `protocache_core::runtime::MessageView`
-- use `protocache_core::mutable` for mutable document workflows
-- add `protocache-extension` only when you need schema loading, reflection, or protobuf/prost conversion
-
-Most users should not need to work with descriptor wiring or dynamic reflection types directly unless they are building schema-driven tooling.
-
-## Security and Compatibility
-
-- The supported MSRV is Rust `1.89`.
-- Official support is limited to 64-bit targets.
-- `protocache-extension` is pure Rust by default; `native-proto` adds a
-  Unix-only C++/libprotoc FFI boundary.
-- The repository test/benchmark crate is not published. Its pinned
-  FlatBuffers and Fory dependencies are used only with checked-in,
-  locally-generated benchmark fixtures and are not dependencies of the three
-  public crates.
-- Report suspected security issues privately to the maintainer using the
-  contact address in the crate metadata.
+The test build writes generated bindings to Cargo's `OUT_DIR`. Run
+`python3 scripts/regenerate-test-bindings.py --check` to compare them with
+the checked-in snapshots. Omit `--check` to update the snapshots.
 
 ## 1.x Compatibility Contract
 
+- The supported deployment model uses trusted ProtoCache data on 64-bit Rust
+  targets. Production-level hostile-input fuzzing and Miri coverage remain
+  outside the current validation scope.
 - Public runtime, encoding, mutable, and extension APIs retain source
   compatibility within `1.x`, including traits used by generated bindings.
   Low-level callers must follow the documented Unit/Buffer and schema contracts.
@@ -297,3 +242,8 @@ Most users should not need to work with descriptor wiring or dynamic reflection 
 - Rust 1.89 is the baseline MSRV. An MSRV increase will be announced and made in
   a minor release, not a patch. Changes to publicly exposed dependency types
   that break source compatibility require a major release.
+
+## Reporting Security Issues
+
+Report suspected security issues privately to the maintainer using the contact
+address in the crate metadata.
