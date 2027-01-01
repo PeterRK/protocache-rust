@@ -27,10 +27,10 @@ message Small {
 
 message Main {
     int32 i32 = 1;
-    string str = 7;
-    Small object = 11;
-    repeated int32 i32v = 12;
-    map<string, int32> index = 26;
+    string str = 2;
+    Small object = 3;
+    repeated int32 i32v = 4;
+    map<string, int32> index = 5;
 }
 "#;
 
@@ -54,8 +54,8 @@ message ArrMap {
 }
 
 message Main {
-    Vec2D matrix = 28;
-    ArrMap arrays = 30;
+    Vec2D matrix = 1;
+    ArrMap arrays = 2;
 }
 "#;
 
@@ -75,6 +75,44 @@ fn load_reflect_descriptor_pool_from_proto_file(
     let file = parse_proto_file(path)?;
     DescriptorPool::from_file_descriptor_set(prost_types::FileDescriptorSet { file: vec![file] })
         .map_err(crate::utils::ProtoError::Reflect)
+}
+
+#[test]
+fn rejects_unwritable_protobuf_schemas_even_at_default_values() {
+    let schema = r#"syntax = "proto3";
+        message Empty {}
+        message Retired { int32 old = 1 [deprecated=true]; }
+        message Gone { option deprecated = true; int32 value = 1; }
+        message Sparse { int32 value = 8; }
+        message BadAlias { repeated int32 _ = 1 [deprecated=true]; }
+        message BadMap { map<bool, string> entries = 1; }
+        message BadMapAlias { map<bool, string> _ = 1; }
+        message Good { int32 old = 1 [deprecated=true]; int32 value = 8; }
+    "#;
+    let (_dir, path) = write_test_schema_file(schema);
+    let pool = crate::utils::parse_proto_file(&path).unwrap();
+    let pool = DescriptorPool::from_file_descriptor_set(prost_types::FileDescriptorSet {
+        file: vec![pool],
+    })
+    .unwrap();
+    for name in [
+        "Empty",
+        "Retired",
+        "Gone",
+        "Sparse",
+        "BadAlias",
+        "BadMap",
+        "BadMapAlias",
+        "Good",
+    ] {
+        let root = DynamicMessage::new(pool.get_message_by_name(name).unwrap());
+        let result = serialize_dynamic(&root);
+        if name == "Good" {
+            assert_eq!(result.unwrap(), [0]);
+        } else {
+            assert!(result.is_err(), "{name}");
+        }
+    }
 }
 
 #[test]
@@ -112,10 +150,10 @@ fn serializes_dynamic_message_via_read_only_reflection() {
     let words = serialize_dynamic(&root).unwrap();
     let view = MessageView::new(&words).unwrap();
     assert_eq!(view.scalar::<i32>(0), Some(42));
-    assert_eq!(view.string(6).unwrap().as_str(), Some("hello"));
-    assert_eq!(view.array(11).unwrap().len(), 3);
-    assert_eq!(view.map(25).unwrap().len(), 1);
-    let object = view.message(10).unwrap();
+    assert_eq!(view.string(1).unwrap().as_str(), Some("hello"));
+    assert_eq!(view.array(3).unwrap().len(), 3);
+    assert_eq!(view.map(4).unwrap().len(), 1);
+    let object = view.message(2).unwrap();
     assert_eq!(object.scalar::<i32>(0), Some(7));
     assert_eq!(object.scalar::<bool>(1), Some(true));
     assert_eq!(object.string(3).unwrap().as_str(), Some("nested"));
@@ -142,8 +180,8 @@ fn protobuf_bytes_and_prost_entry_points_match() {
     let message_view = MessageView::new(&from_message).unwrap();
     assert_eq!(bytes_view.scalar::<i32>(0), Some(123));
     assert_eq!(message_view.scalar::<i32>(0), Some(123));
-    assert_eq!(bytes_view.string(6).unwrap().as_str(), Some("hi"));
-    assert_eq!(message_view.string(6).unwrap().as_str(), Some("hi"));
+    assert_eq!(bytes_view.string(1).unwrap().as_str(), Some("hi"));
+    assert_eq!(message_view.string(1).unwrap().as_str(), Some("hi"));
 }
 
 #[test]
@@ -181,9 +219,9 @@ fn serializes_alias_fields_without_mutable_runtime() {
 
     let words = serialize_dynamic(&root).unwrap();
     let view = MessageView::new(&words).unwrap();
-    assert_eq!(view.field(27).unwrap().detect_array().unwrap().len(), 4);
+    assert_eq!(view.field(0).unwrap().detect_array().unwrap().len(), 4);
     assert_eq!(
-        MapView::new(view.field(29).unwrap().detect_map().unwrap())
+        MapView::new(view.field(1).unwrap().detect_map().unwrap())
             .unwrap()
             .len(),
         1
@@ -240,6 +278,8 @@ fn loads_and_dumps_json_via_reflection() {
         Some("hello")
     );
 
+    #[cfg(target_os = "linux")]
+    assert!(dump_json(&message, "/dev/full").is_err());
     dump_json(&message, &json_path).unwrap();
     let dumped = fs::read_to_string(&json_path).unwrap();
     let parsed = serde_json::from_str::<serde_json::Value>(&dumped).unwrap();

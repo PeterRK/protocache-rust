@@ -214,6 +214,11 @@ impl<'a> FieldView<'a> {
         }
     }
 
+    /// Reports an out-of-line pointer in a schema-declared object cell.
+    pub fn is_object_offset(self) -> bool {
+        self.tail.first().is_some_and(|word| word & 3 == 3)
+    }
+
     // Distance from the referenced payload start to the enclosing slice's end.
     // Only inspect cells whose schema says they store objects. Scalar bits may
     // look exactly like an offset.
@@ -399,6 +404,21 @@ impl<'a> MessageView<'a> {
     #[inline(always)]
     pub fn detect(words: &'a [u32]) -> Option<&'a [u32]> {
         words.get(..Self::detect_len(words)?)
+    }
+
+    /// Reports fields beyond a schema's highest one-based field number.
+    pub fn has_fields_after(self, max_number: usize) -> bool {
+        if max_number <= 12 {
+            return self.section != 0 || (self.head >> 8) >> (2 * max_number) != 0;
+        }
+        let section = (max_number - 13) / 25 + 1;
+        if self.section != section {
+            return self.section > section;
+        }
+        let start = 1 + 2 * (section - 1);
+        let widths = u64::from(self.words[start]) | (u64::from(self.words[start + 1]) << 32);
+        let known = (max_number - 13) % 25 + 1;
+        (widths & ((1 << 50) - 1)) >> (2 * known) != 0
     }
 
     /// Returns whether the message contains the field with zero-based `id`.

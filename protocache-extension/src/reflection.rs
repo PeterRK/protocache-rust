@@ -269,6 +269,12 @@ impl DescriptorPool {
                 !source_type.starts_with('.') || full_name(message_name, entry.name()) == map_name
             });
             if let Some(entry) = entry {
+                if entry.field.len() != 2 || !repeated {
+                    return Err(RegisterError::UnsupportedFieldType {
+                        message: message_name.to_owned(),
+                        field: source.name().to_owned(),
+                    });
+                }
                 let map_key = convert_type(&entry.field[0]).ok_or_else(|| {
                     RegisterError::UnsupportedFieldType {
                         message: message_name.to_owned(),
@@ -492,36 +498,37 @@ fn is_map_entry(options: Option<&MessageOptions>) -> bool {
     options.and_then(|opts| opts.map_entry).unwrap_or(false)
 }
 
-fn is_deprecated_message(options: Option<&MessageOptions>) -> bool {
-    options.and_then(|opts| opts.deprecated).unwrap_or(false)
+fn deprecated(value: Option<bool>, options: &[UninterpretedOption]) -> bool {
+    value.unwrap_or_else(|| options.iter().any(|option| {
+        matches!(option.name.as_slice(), [name] if !name.is_extension && name.name_part == "deprecated")
+            && option.identifier_value.as_deref() == Some("true")
+    }))
+}
+
+pub(crate) fn is_deprecated_message(options: Option<&MessageOptions>) -> bool {
+    options.is_some_and(|o| deprecated(o.deprecated, &o.uninterpreted_option))
 }
 
 fn is_deprecated_enum(item: &EnumDescriptorProto) -> bool {
     item.options
         .as_ref()
-        .and_then(|opts| opts.deprecated)
-        .unwrap_or(false)
+        .is_some_and(|o| deprecated(o.deprecated, &o.uninterpreted_option))
 }
 
 pub(crate) fn is_deprecated_field(field: &FieldDescriptorProto) -> bool {
     field
         .options
         .as_ref()
-        .and_then(|opts| opts.deprecated)
-        .unwrap_or(false)
+        .is_some_and(|o| deprecated(o.deprecated, &o.uninterpreted_option))
 }
 
 // The alias convention is based on declared fields, including deprecated slots.
-// Keep this shared with dynamic encoding; the generator uses the validated pool.
+// Both reflection and producer validation use the declared alias shape.
 pub(crate) fn alias_field<'a>(
     name: &str,
     message: &'a DescriptorProto,
 ) -> Result<Option<&'a FieldDescriptorProto>, RegisterError> {
-    let Some(field) = message
-        .field
-        .iter()
-        .find(|field| field.name() == "_" && !is_deprecated_field(field))
-    else {
+    let Some(field) = message.field.iter().find(|field| field.name() == "_") else {
         return Ok(None);
     };
     if message.field.len() != 1 || field.number() != 1 || field.label() != Label::Repeated {
@@ -533,18 +540,10 @@ pub(crate) fn alias_field<'a>(
 }
 
 fn validate_field_shape(name: &str, fields: &[FieldDescriptorProto]) -> Result<(), RegisterError> {
-    let field_count = fields.len();
-    if field_count == 0 {
-        return Err(RegisterError::EmptyMessage {
-            name: name.to_owned(),
-        });
-    }
-
-    let mut max_field_number = 1;
     let mut used_ids = BTreeSet::new();
     for field in fields {
         let number = field.number();
-        if number <= 0 {
+        if !(1..=6387).contains(&number) {
             return Err(RegisterError::InvalidFieldNumber {
                 message: name.to_owned(),
                 field: field.name().to_owned(),
@@ -557,21 +556,50 @@ fn validate_field_shape(name: &str, fields: &[FieldDescriptorProto]) -> Result<(
                 id: (number - 1) as usize,
             });
         }
-        max_field_number = max_field_number.max(number);
     }
 
-    if max_field_number > (12 + 25 * 255)
-        || ((max_field_number as usize).saturating_sub(field_count) > 6
-            && (max_field_number as usize) > field_count * 2)
-    {
+    Ok(())
+}
+
+/// Validates producer field numbers, density and active fields, returning the alias field if present.
+pub fn validate_write_shape<'a>(
+    name: &str,
+    message: &'a DescriptorProto,
+) -> Result<Option<&'a FieldDescriptorProto>, RegisterError> {
+    let alias = alias_field(name, message)?;
+    if alias.is_some_and(is_deprecated_field) {
+        return Err(RegisterError::InvalidAlias {
+            name: name.to_owned(),
+        });
+    }
+    let field_count = message.field.len();
+    let mut max_field_number = 0;
+    let mut active = false;
+    for field in &message.field {
+        let number = field.number();
+        if !(1..=6387).contains(&number) {
+            return Err(RegisterError::InvalidFieldNumber {
+                message: name.to_owned(),
+                field: field.name().to_owned(),
+                number,
+            });
+        }
+        max_field_number = max_field_number.max(number);
+        active |= !is_deprecated_field(field);
+    }
+    if !active {
+        return Err(RegisterError::EmptyMessage {
+            name: name.to_owned(),
+        });
+    }
+    if max_field_number as usize > field_count + 6 && max_field_number as usize > field_count * 2 {
         return Err(RegisterError::OverlySparseFieldIds {
             name: name.to_owned(),
             max_field_number,
             field_count,
         });
     }
-
-    Ok(())
+    Ok(alias)
 }
 
 #[cfg(test)]
@@ -866,7 +894,9 @@ mod tests {
     #[test]
     fn rejects_invalid_shapes() {
         let mut pool = DescriptorPool::default();
-        let err = pool.register(&empty_message_file()).unwrap_err();
+        let file = empty_message_file();
+        pool.register(&file).unwrap();
+        let err = validate_write_shape("test", &file.message_type[0]).unwrap_err();
         assert!(matches!(err, RegisterError::EmptyMessage { .. }));
 
         let mut pool = DescriptorPool::default();
@@ -886,7 +916,9 @@ mod tests {
         assert!(matches!(err, RegisterError::UnsupportedMapKeyType { .. }));
 
         let mut pool = DescriptorPool::default();
-        let err = pool.register(&overly_sparse_file()).unwrap_err();
+        let file = overly_sparse_file();
+        pool.register(&file).unwrap();
+        let err = validate_write_shape("test", &file.message_type[0]).unwrap_err();
         assert!(matches!(err, RegisterError::OverlySparseFieldIds { .. }));
     }
 

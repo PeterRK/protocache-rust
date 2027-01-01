@@ -316,6 +316,19 @@ impl<'a, T: MutableArrayElement<'a>> MutableArray<'a, T> {
         })
     }
 
+    /// Writes a standalone array, replacing the previous buffer contents.
+    pub fn serialize_into_buffer<'b>(
+        &self,
+        buffer: &'b mut Buffer,
+    ) -> Result<&'b [u32], MutableError> {
+        buffer.clear();
+        let unit = self.encode_to_unit(buffer)?;
+        if !unit.is_segment() {
+            buffer.put_words(unit.inline_words());
+        }
+        Ok(buffer.view())
+    }
+
     /// Encodes the array into `buffer` and returns its field representation.
     pub fn encode_to_unit(&self, buffer: &mut Buffer) -> Result<Unit, MutableError> {
         T::encode_array(&self.values, buffer)
@@ -687,14 +700,30 @@ impl<'a, const N: usize, const WORDS: usize> MutableMessage<'a, N, WORDS> {
         buffer: &mut Buffer,
         unit: &mut Unit,
     ) -> Result<(), MutableError> {
-        if !self.was_accessed(id) {
-            *unit = self
-                .field(id)
-                .and_then(T::detect)
-                .map(|words| copy_words(words, buffer, true))
-                .unwrap_or_else(Unit::empty);
-            return Ok(());
-        }
+        let rebuilt;
+        let field = if self.was_accessed(id) {
+            field
+        } else {
+            let Some(source) = self.field(id) else {
+                *unit = Unit::empty();
+                return Ok(());
+            };
+            if let Some(words) = T::detect(source) {
+                *unit = copy_words(words, buffer, true);
+                return Ok(());
+            }
+            if !T::BORROWS_OBJECT {
+                *unit = Unit::empty();
+                return Ok(());
+            }
+            // An unknown trailing field can hide the end of a nested object.
+            // Decode known fields instead of copying an incomplete prefix.
+            rebuilt = T::decode(source).ok_or_else(|| MutableError::SerializeFailed {
+                descriptor: std::any::type_name::<T>().to_owned(),
+                field: id.to_string(),
+            })?;
+            &rebuilt
+        };
 
         if field.is_empty_field() {
             *unit = Unit::empty();
@@ -996,7 +1025,7 @@ impl<'a, T: MutableArrayElement<'a>> MutableField<'a> for MutableArray<'a, T> {
 
     #[inline(always)]
     fn detect(field: FieldView<'a>) -> Option<&'a [u32]> {
-        Self::detect_array_field(field)
+        T::detect_array_field(field)
     }
 
     fn encode(&self, buffer: &mut Buffer) -> Result<Unit, MutableError> {
@@ -1055,15 +1084,7 @@ impl<'a, K: MutableMapKey<'a>, V: MutableField<'a>> MutableField<'a> for Mutable
     }
 }
 
-impl<'a, T: MutableArrayElement<'a>> MutableArrayElement<'a> for MutableArray<'a, T> {
-    #[inline(always)]
-    fn detect_array_field(field: FieldView<'a>) -> Option<&'a [u32]> {
-        field
-            .object_words()
-            .and_then(detect_array_words::<T>)
-            .or_else(|| T::detect_array_field(field))
-    }
-}
+impl<'a, T: MutableArrayElement<'a>> MutableArrayElement<'a> for MutableArray<'a, T> {}
 
 impl<'a, K: MutableMapKey<'a>, V: MutableField<'a>> MutableArrayElement<'a>
     for MutableMap<'a, K, V>
@@ -1202,6 +1223,40 @@ mod tests {
     use super::{MutableArray, MutableMap, drop_present_unit, should_omit_message_unit};
     use crate::mutable::MutableField;
     use crate::{ArrayView, Buffer, MapView, Unit};
+
+    #[test]
+    fn scalar_and_bool_roots_replace_reused_buffer() {
+        let mut buffer = Buffer::new();
+        for count in [0, 1, 7, 0] {
+            let numbers = MutableArray::from(vec![u64::MAX; count]);
+            let words = numbers.serialize_into_buffer(&mut buffer).unwrap();
+            assert_eq!(ArrayView::new(words).unwrap().width(), 2);
+            assert_eq!(
+                MutableArray::<u64>::from_words(words).unwrap().as_slice(),
+                numbers.as_slice()
+            );
+            let flags = MutableArray::from(vec![true; count]);
+            let words = flags.serialize_into_buffer(&mut buffer).unwrap();
+            assert_eq!(
+                MutableArray::<bool>::from_words(words).unwrap().as_slice(),
+                flags.as_slice()
+            );
+        }
+        for flag in [false, true] {
+            buffer.clear();
+            let map = MutableMap::from_iter([(7i32, flag)]);
+            map.encode_to_unit(&mut buffer).unwrap();
+            assert_eq!(
+                MapView::new(buffer.view())
+                    .unwrap()
+                    .find_scalar(7i32)
+                    .unwrap()
+                    .value()
+                    .scalar::<bool>(),
+                Some(flag)
+            );
+        }
+    }
 
     #[test]
     fn default_object_array_encoding_handles_stack_and_heap_sizes() {

@@ -551,13 +551,14 @@ pub fn serialize_str(value: &str, buffer: &mut Buffer) -> Option<Unit> {
 /// Encodes message fields, restricting referenced segments to data written
 /// since the caller-provided `last` buffer length.
 pub fn serialize_message_at(fields: &mut [Unit], buffer: &mut Buffer, last: usize) -> Option<Unit> {
+    let written = buffer.len().checked_sub(last)?;
     let used_len = fields
         .iter()
         .rposition(|unit| !unit.is_empty())
         .map(|index| index + 1)
         .unwrap_or(0);
     if used_len == 0 {
-        let last = buffer.len();
+        buffer.shrink(written);
         buffer.put(0);
         return Some(Unit::segment(last, buffer.len()));
     }
@@ -565,6 +566,8 @@ pub fn serialize_message_at(fields: &mut [Unit], buffer: &mut Buffer, last: usiz
 
     let mut body_size = 0usize;
     let mut size = 0usize;
+    let mut payload_words = 0usize;
+    let mut ordered = true;
     for field in fields.iter().rev() {
         if field.inline_len != 0 {
             body_size += field.inline_len;
@@ -572,6 +575,8 @@ pub fn serialize_message_at(fields: &mut [Unit], buffer: &mut Buffer, last: usiz
         } else if field.segment.len != 0 {
             body_size += 1;
             size += field.segment.len;
+            payload_words += field.segment.len;
+            ordered &= field.segment.pos.checked_sub(payload_words) == Some(last);
         }
     }
     if size >= (1usize << 30) {
@@ -581,6 +586,19 @@ pub fn serialize_message_at(fields: &mut [Unit], buffer: &mut Buffer, last: usiz
     let section = (fields.len() + 12) / 25;
     if section > 0xff {
         return None;
+    }
+
+    // Generated writers already prepend child segments in reverse field order.
+    // Repack other layouts so a copied message always owns its complete subtree.
+    if !ordered || payload_words != written {
+        let mut payload = Vec::with_capacity(payload_words);
+        for field in fields.iter_mut().filter(|f| f.is_segment()) {
+            let pos = last + payload_words - payload.len();
+            payload.extend_from_slice(unit_words(field, buffer)?);
+            field.segment.pos = pos;
+        }
+        buffer.shrink(written);
+        buffer.put_words(&payload);
     }
 
     let head_size = 1 + section * 2;
@@ -637,7 +655,18 @@ pub fn serialize_message_at(fields: &mut [Unit], buffer: &mut Buffer, last: usiz
 #[inline(always)]
 /// Encodes a message from zero-based field units.
 pub fn serialize_message(fields: &mut [Unit], buffer: &mut Buffer) -> Option<Unit> {
-    serialize_message_at(fields, buffer, buffer.len())
+    // Reuse the children in place if they occupy the whole front of the buffer.
+    // Preserve unrelated data when segments were taken from elsewhere in it.
+    let mut last = buffer.len();
+    let mut words = 0;
+    for field in fields.iter().filter(|f| f.is_segment()) {
+        last = last.min(field.segment.end());
+        words += field.segment.len;
+    }
+    if buffer.len() - last != words {
+        last = buffer.len();
+    }
+    serialize_message_at(fields, buffer, last)
 }
 
 #[inline(always)]
@@ -992,6 +1021,29 @@ mod tests {
         assert_eq!(small.inline_words().len(), 1);
         fold_field(&mut buffer, &mut small);
         assert_eq!(small.inline_words().len(), 1);
+    }
+
+    #[test]
+    fn message_reorders_external_fields_and_returns_the_whole_subtree() {
+        let mut buffer = Buffer::new();
+        buffer.put(0xfeed);
+        let first = serialize_str("first long string", &mut buffer).unwrap();
+        let second = serialize_str("second long string", &mut buffer).unwrap();
+        let child = serialize_message(&mut [first, second], &mut buffer).unwrap();
+        assert_eq!(child.size(), buffer.len() - 1);
+        let array = super::serialize_array_at(&[child], &mut buffer, 1).unwrap();
+        let words = &buffer.view()[..array.size()];
+        let view = ArrayView::new(words)
+            .unwrap()
+            .field(0)
+            .unwrap()
+            .message()
+            .unwrap();
+        let first = view.field(0).unwrap().detect_string().unwrap();
+        let second = view.field(1).unwrap().detect_string().unwrap();
+        assert_eq!(first.as_ptr_range().end, second.as_ptr());
+        assert_eq!(view.string(1).unwrap().as_str(), Some("second long string"));
+        assert_eq!(buffer.view().last(), Some(&0xfeed));
     }
 
     #[test]

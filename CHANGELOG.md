@@ -19,7 +19,14 @@ file. The project follows Semantic Versioning.
 
 - Bound clean nested message copies during mutable writeback for regenerated
   bindings, including array elements and map values.
-- Serialize a new message with only deprecated fields as the empty message.
+- Reject schemas with zero active fields or excessive gaps during generation
+  and Protobuf serialization. Reflection accepts historical empty and sparse
+  views and recognizes deprecation options from the native parser.
+- Regenerated bindings rebuild known fields when an appended or retired field
+  makes the encoded extent indeterminate. Message writers store child payloads
+  in field-number order, including when low-level callers supply other orders.
+- Support standalone mutable array writes into a reused buffer, including
+  packed booleans and empty numeric arrays. Report buffered JSON write errors.
 - Generate callable accessors for Rust keyword fields and associated constants
   for protobuf enum aliases.
 

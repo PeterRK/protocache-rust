@@ -563,8 +563,8 @@ fn benchmark_serialize_rejects_unsupported_shapes_match_cpp() {
     )
     .unwrap();
     let mut pc_pool = PcDescriptorPool::default();
-    let err = pc_pool.register(&empty_file).unwrap_err();
-    assert!(matches!(err, RegisterError::EmptyMessage { .. }));
+    pc_pool.register(&empty_file).unwrap();
+    assert!(pc_pool.find("cov.Empty").unwrap().fields.is_empty());
 
     let bad_map_file = parse_proto(
         "syntax = \"proto3\";\npackage cov;\nmessage BadMap {\n  map<bool, int32> m = 1;\n}\n",
@@ -638,4 +638,24 @@ fn dynamic_container_workloads_match_protobuf_traversal() {
         traverse_pc_main(MessageView::new(&words).unwrap(), &mut actual).unwrap();
         assert_eq!(actual.fuse(), expected.fuse(), "maps={maps}");
     }
+}
+
+#[test]
+fn benchmark_failures_are_aggregated_and_unrelated_cases_still_run() {
+    let missing = Path::new("missing-benchmark-schema.proto");
+    let mut config = BenchConfig {
+        only: Some("pc-compress".into()),
+        loops: 1,
+    };
+    run_benchmarks(&config, missing).unwrap();
+    config.only = None;
+    let err = run_benchmarks(&config, missing).unwrap_err().to_string();
+    for name in [
+        "protobuf-reflect",
+        "protocache-reflect",
+        "protocache-serialize-maps",
+    ] {
+        assert!(err.contains(name), "{err}");
+    }
+    assert!(!err.contains("pc-compress"), "{err}");
 }

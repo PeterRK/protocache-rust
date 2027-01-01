@@ -41,9 +41,9 @@ enum Synonym {
   FIRST = -1;
   OTHER = -1;
 }
-message Retired { int32 old = 1 [deprecated = true]; }
+message Retired { int32 old = 1 [deprecated = true]; int32 active = 8; }
 
-message OldChild { int32 value = 1; }
+message OldChild { int32 value = 1; string retired = 2 [deprecated = true]; int32 active = 3; }
 message NewChild { int32 value = 1; string extra = 2; }
 message OldEnvelope {
   OldChild child = 1;
@@ -58,4 +58,6 @@ message NewEnvelope {
   map<string, NewChild> objects = 3;
   string trailer = 4;
   int32 scalar = 5;
+  int32 padding = 12;
+  string appended = 13;
 }

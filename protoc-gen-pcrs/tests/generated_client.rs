@@ -79,3 +79,98 @@ fn generated_names_and_recursive_messages_compile_and_roundtrip() {
         .arg(dir.path().join("Cargo.toml"))
         .env("CARGO_TARGET_DIR", dir.path().join("target")));
 }
+
+#[test]
+fn validates_selected_schemas_and_references_across_imports() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("dep.proto"),
+        r#"syntax = "proto3";
+        package dep;
+        message Available { int32 id = 1; }
+        message Empty {}
+        message Retired { int32 old = 1 [deprecated=true]; }
+        message Gone { option deprecated = true; message Child { int32 id = 1; } }
+        enum GoneEnum { option deprecated = true; ZERO = 0; }
+    "#,
+    )
+    .unwrap();
+    for (syntax, declaration, error) in [
+        ("proto3", "message Root { dep.Available value = 1; }", None),
+        (
+            "proto3",
+            "message Root { option deprecated=true; message Empty {} }",
+            None,
+        ),
+        (
+            "proto2",
+            "message Root { optional int32 id = 1; }",
+            Some("proto3"),
+        ),
+        (
+            "proto3",
+            "message Root { int32 old = 1 [deprecated=true]; }",
+            Some("EmptyMessage"),
+        ),
+        (
+            "proto3",
+            "message Root { repeated int32 _ = 1 [deprecated=true]; }",
+            Some("InvalidAlias"),
+        ),
+        (
+            "proto3",
+            "message Root { int32 id = 8; }",
+            Some("OverlySparse"),
+        ),
+        (
+            "proto3",
+            "message Root { dep.Empty value = 1; }",
+            Some("unavailable type"),
+        ),
+        (
+            "proto3",
+            "message Root { dep.Retired value = 1; }",
+            Some("unavailable type"),
+        ),
+        (
+            "proto3",
+            "message Root { map<string, dep.Gone.Child> value = 1; }",
+            Some("unavailable type"),
+        ),
+        (
+            "proto3",
+            "message Root { dep.GoneEnum value = 1; }",
+            Some("unavailable type"),
+        ),
+        (
+            "proto3",
+            "message Root { map<bool, string> value = 1; }",
+            Some("map key"),
+        ),
+    ] {
+        fs::write(
+            root.join("root.proto"),
+            format!("syntax = \"{syntax}\"; import \"dep.proto\"; {declaration}"),
+        )
+        .unwrap();
+        let result = Command::new("protoc")
+            .current_dir(root)
+            .arg(format!(
+                "--plugin=protoc-gen-pcrs={}",
+                env!("CARGO_BIN_EXE_protoc-gen-pcrs")
+            ))
+            .args(["-I.", "--pcrs_out=.", "root.proto"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(
+            result.status.success(),
+            error.is_none(),
+            "{declaration}: {stderr}"
+        );
+        if let Some(expected) = error {
+            assert!(stderr.contains(expected), "{stderr}");
+        }
+    }
+}

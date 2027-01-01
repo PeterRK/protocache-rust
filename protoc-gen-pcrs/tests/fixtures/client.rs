@@ -39,18 +39,23 @@ fn check_nested_writeback(count: usize) {
     *source.trailer() = "sibling stored after the map".into();
     *source.scalar() = 19; // Low bits resemble a wire offset.
     let words = source.SerializeWords().unwrap();
+    let mut matching = NewEnvelopeMutable::FromWords(&words).unwrap();
+    assert_eq!(matching.children().len(), count);
+    assert_eq!(matching.objects().len(), count);
+    assert_eq!(matching.SerializeWords().unwrap().len(), words.len());
     let mut old = OldEnvelopeMutable::FromWords(&words).unwrap();
     assert_eq!(old.SerializeWords().unwrap(), words);
     let _ = old.child();
     assert_eq!(old.children().len(), count);
     assert_eq!(old.objects().len(), count);
     let encoded = old.SerializeWords().unwrap();
-    assert_eq!(encoded.len(), words.len());
+    assert!(encoded.len() <= words.len());
     let view = app::inner::NewEnvelope::FromWords(&encoded).unwrap();
-    assert_eq!(
-        view.child().unwrap().extra(),
-        Some("stored by a newer schema")
-    );
+    let child = view.child().unwrap();
+    assert_eq!(child.value(), 7);
+    if child.HasField(app::inner::NewChild::EXTRA_FIELD_ID) {
+        assert_eq!(child.extra(), Some("stored by a newer schema"));
+    }
     assert_eq!(view.scalar(), 19);
     assert_eq!(view.trailer(), Some("sibling stored after the map"));
     for i in 0..count {
@@ -59,15 +64,72 @@ fn check_nested_writeback(count: usize) {
         let map_item = view.objects().unwrap().find_str(&key).unwrap().1;
         for item in [array_item, map_item] {
             assert_eq!(item.value(), i as i32 + 1);
-            assert_eq!(
-                item.extra(),
-                (i % 3 != 0).then_some("stored by a newer schema")
-            );
+            if item.HasField(app::inner::NewChild::EXTRA_FIELD_ID) {
+                assert_ne!(i % 3, 0);
+                assert_eq!(item.extra(), Some("stored by a newer schema"));
+            }
         }
     }
 }
 
+fn check_unknown_tail() {
+    use app::inner::{NewChild, NewEnvelope, OldChild, OldEnvelope};
+    let mut child = NewChildMutable::New();
+    *child.extra() = "long retired payload".into();
+    let encoded = child.SerializeWords().unwrap();
+    assert!(OldChild::Detect(&encoded).is_none());
+    assert_eq!(
+        OldChildMutable::FromWords(&encoded)
+            .unwrap()
+            .SerializeWords()
+            .unwrap(),
+        [0]
+    );
+
+    let mut root = NewEnvelopeMutable::New();
+    *root.child() = child.clone(); // This child becomes empty when rebuilt.
+    *child.value() = 17;
+    root.children().push(child.clone());
+    root.objects().insert("key".into(), child);
+    *root.appended() = "unknown extended-section field".into();
+    let words = root.SerializeWords().unwrap();
+    assert!(OldEnvelope::Detect(&words).is_none());
+    for edit in [false, true] {
+        let mut old = OldEnvelopeMutable::FromWords(&words).unwrap();
+        if edit {
+            *old.scalar() = 42;
+        }
+        let encoded = old.SerializeWords().unwrap();
+        let out = NewEnvelope::FromWords(&encoded).unwrap();
+        assert!(!out.HasField(NewEnvelope::APPENDED_FIELD_ID));
+        assert!(!out.HasField(NewEnvelope::CHILD_FIELD_ID));
+        assert_eq!(out.scalar(), if edit { 42 } else { 0 });
+        for item in [
+            out.children().unwrap().get(0).unwrap(),
+            out.objects().unwrap().find_str("key").unwrap().1,
+        ] {
+            assert_eq!(item.value(), 17);
+            if item.HasField(NewChild::EXTRA_FIELD_ID) {
+                assert_eq!(item.extra(), Some("long retired payload"));
+            }
+        }
+    }
+    let mut known = OldChildMutable::New();
+    *known.value() = 7;
+    let words = known.SerializeWords().unwrap();
+    let mut enclosing = words.clone();
+    enclosing.extend_from_slice(&[111, 222, 333]);
+    assert_eq!(
+        OldChildMutable::FromWords(&enclosing)
+            .unwrap()
+            .SerializeWords()
+            .unwrap(),
+        words
+    );
+}
+
 fn main() {
+    check_unknown_tail();
     for count in [1, 4, 16, 64, 128] {
         check_nested_writeback(count);
     }

@@ -139,8 +139,18 @@ cargo run -p protocache-core --example basic
 
 ## Code Generation
 
-Code generation targets the portable proto3 schema subset. Proto2 compatibility
-is outside the supported scope.
+Code generation requires proto3. Each ordinary message selected for generation
+must have an active field. Field numbers range from 1 to 6387. With `n`
+declared fields, the highest number must be at most `max(n + 6, 2 * n)`.
+Deprecated fields count toward this limit. Protobuf writers enforce these
+rules even for a default-valued message, which encodes as one zero word.
+To retire an alias, deprecate the message containing its sole `_` field.
+Reflection accepts empty and sparse historical declarations.
+
+Append fields above the highest previously published number. Gaps and retired
+numbers remain reserved. Regenerated mutable bindings copy complete subtrees
+when they can establish the end of the data. Otherwise they rebuild from the
+known fields, which can drop unknown or retired fields during writeback.
 
 Build the `protoc` plugin and generate typed readonly Rust APIs from the existing test schema:
 

@@ -5,6 +5,22 @@ use crate::{
 };
 
 #[test]
+fn unknown_field_boundary_uses_width_bits_across_sections() {
+    for number in [1, 12, 13, 37, 38, 6387] {
+        let mut fields = vec![Unit::empty(); number];
+        fields[0] = serialize_scalar(1i32);
+        fields[number - 1] = serialize_scalar(7i32);
+        let mut buffer = Buffer::new();
+        crate::serialize_message(&mut fields, &mut buffer).unwrap();
+        let view = MessageView::new(buffer.view()).unwrap();
+        assert!(view.has_fields_after(number - 1));
+        assert!(!view.has_fields_after(number));
+        assert!(!view.has_fields_after(usize::MAX));
+        assert!(!view.has_field(usize::MAX));
+    }
+}
+
+#[test]
 fn reads_scalar_message() {
     let words = [0x0000_0100u32, 42u32];
     let view = MessageView::new(&words).unwrap();

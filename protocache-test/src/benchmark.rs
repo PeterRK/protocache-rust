@@ -286,96 +286,115 @@ impl BenchConfig {
 
 fn main() -> BenchResult<()> {
     let config = BenchConfig::from_args().map_err(|err| format!("argument error: {err}"))?;
-    let schema_path = repo_root().join("tests/fixtures/proto/test.proto");
+    run_benchmarks(
+        &config,
+        &repo_root().join("tests/fixtures/proto/test.proto"),
+    )
+}
 
+fn run_benchmarks(config: &BenchConfig, schema_path: &Path) -> BenchResult<()> {
     let protobuf_raw = protobuf_fixture_bytes();
-    #[cfg(protocache_test_has_flatbuffers_generated)]
-    let flatbuffers_raw = flatbuffers_fixture_bytes();
-    #[cfg(protocache_test_has_fory_generated)]
-    let fory_raw = fs::read(repo_root().join("tests/fixtures/benchmark/test.fr"))?;
     let protocache_raw = protocache_fixture_bytes();
-    let protocache_words = bytes_to_words(protocache_raw);
-    let protocache_dynamic = load_benchmark_dynamic_message(protobuf_raw, &schema_path)?;
+    let words = bytes_to_words(protocache_raw);
+    let loops = config.loops;
+    let mut selected = 0;
+    let mut failures = Vec::new();
+    let mut run = |name: &str, job: &dyn Fn() -> BenchResult<()>| {
+        if config.should_run(name) {
+            selected += 1;
+            if let Err(error) = job() {
+                eprintln!("{name}: {error}");
+                failures.push(name.to_owned());
+            }
+        }
+    };
 
-    if config.should_run("protobuf") {
-        benchmark_protobuf(protobuf_raw, config.loops)?;
-    }
+    run("protobuf", &|| benchmark_protobuf(protobuf_raw, loops));
     #[cfg(protocache_test_has_flatbuffers_generated)]
-    if config.should_run("flatbuffers") {
-        benchmark_flatbuffers(flatbuffers_raw, config.loops)?;
-    }
+    run("flatbuffers", &|| {
+        benchmark_flatbuffers(flatbuffers_fixture_bytes(), loops)
+    });
     #[cfg(protocache_test_has_fory_generated)]
-    if config.should_run("fory") {
-        benchmark_fory(&fory_raw, config.loops)?;
-    }
-    if config.should_run("protocache") {
-        benchmark_protocache(&protocache_words, protocache_raw, config.loops)?;
-    }
-    if config.should_run("protobuf-reflect") {
-        benchmark_protobuf_reflect(&schema_path, protobuf_raw, config.loops)?;
-    }
-    if config.should_run("protocache-reflect") {
-        benchmark_protocache_reflect(&schema_path, &protocache_words, config.loops)?;
-    }
-    if config.should_run("protocache-ex") {
-        benchmark_protocache_ex(&protocache_words, protocache_raw, config.loops)?;
-    }
+    let read_fory = || fs::read(repo_root().join("tests/fixtures/benchmark/test.fr"));
+    #[cfg(protocache_test_has_fory_generated)]
+    run("fory", &|| benchmark_fory(&read_fory()?, loops));
+    run("protocache", &|| {
+        benchmark_protocache(&words, protocache_raw, loops)
+    });
+    run("protobuf-reflect", &|| {
+        benchmark_protobuf_reflect(schema_path, protobuf_raw, loops)
+    });
+    run("protocache-reflect", &|| {
+        benchmark_protocache_reflect(schema_path, &words, loops)
+    });
+    run("protocache-ex", &|| {
+        benchmark_protocache_ex(&words, protocache_raw, loops)
+    });
 
-    if config.only.is_none()
-        || config.should_run("protobuf-serialize")
-        || config.should_run("protocache-serialize")
-        || config.should_run("protocache-fully")
-        || config.should_run("protocache-partly")
-    {
+    if config.only.as_deref().is_none_or(|name| {
+        name.contains("serialize") || matches!(name, "protocache-fully" | "protocache-partly")
+    }) {
         println!("========serialize========");
     }
-    if config.should_run("protobuf-serialize") {
-        benchmark_protobuf_serialize(protobuf_raw, config.loops)?;
-    }
-    if config.should_run("protocache-serialize") {
-        benchmark_dynamic_to_protocache_serialize(
-            "protocache-serialize",
-            &protocache_dynamic,
-            config.loops,
-        )?;
-    }
+    run("protobuf-serialize", &|| {
+        benchmark_protobuf_serialize(protobuf_raw, loops)
+    });
     for (name, maps) in [
-        ("protocache-serialize-arrays", false),
-        ("protocache-serialize-maps", true),
+        ("protocache-serialize", None),
+        ("protocache-serialize-arrays", Some(false)),
+        ("protocache-serialize-maps", Some(true)),
     ] {
-        if config.should_run(name) {
-            let root = container_workload(&protocache_dynamic, maps);
-            benchmark_dynamic_to_protocache_serialize(name, &root, config.loops)?;
-        }
+        run(name, &|| {
+            let mut root = load_benchmark_dynamic_message(protobuf_raw, schema_path)?;
+            if let Some(maps) = maps {
+                root = container_workload(&root, maps);
+            }
+            benchmark_dynamic_to_protocache_serialize(name, &root, loops)
+        });
     }
-    if config.should_run("protocache-fully") {
-        benchmark_protocache_generated_serialize(&protocache_words, false, config.loops)?;
-    }
-    if config.should_run("protocache-partly") {
-        benchmark_protocache_generated_serialize(&protocache_words, true, config.loops)?;
-    }
+    run("protocache-fully", &|| {
+        benchmark_protocache_generated_serialize(&words, false, loops)
+    });
+    run("protocache-partly", &|| {
+        benchmark_protocache_generated_serialize(&words, true, loops)
+    });
 
-    if config.only.is_none()
-        || config.should_run("pb-compress")
-        || config.should_run("pc-compress")
-        || config.should_run("fb-compress")
-        || config.should_run("fr-compress")
+    if config
+        .only
+        .as_deref()
+        .is_none_or(|name| name.ends_with("-compress"))
     {
         println!("========compress========");
     }
-    if config.should_run("pb-compress") {
-        benchmark_compress("pb", protobuf_raw, config.loops)?;
-    }
-    if config.should_run("pc-compress") {
-        benchmark_compress("pc", protocache_raw, config.loops)?;
-    }
+    run("pb-compress", &|| {
+        benchmark_compress("pb", protobuf_raw, loops)
+    });
+    run("pc-compress", &|| {
+        benchmark_compress("pc", protocache_raw, loops)
+    });
     #[cfg(protocache_test_has_flatbuffers_generated)]
-    if config.should_run("fb-compress") {
-        benchmark_compress("fb", flatbuffers_raw, config.loops)?;
-    }
+    run("fb-compress", &|| {
+        benchmark_compress("fb", flatbuffers_fixture_bytes(), loops)
+    });
     #[cfg(protocache_test_has_fory_generated)]
-    if config.should_run("fr-compress") {
-        benchmark_compress("fr", &fory_raw, config.loops)?;
+    run("fr-compress", &|| {
+        benchmark_compress("fr", &read_fory()?, loops)
+    });
+
+    if selected == 0 {
+        return Err(format!(
+            "benchmark unavailable: {}",
+            config.only.as_deref().unwrap_or_default()
+        )
+        .into());
+    }
+    if !failures.is_empty() {
+        return Err(format!(
+            "{} benchmark(s) failed: {}",
+            failures.len(),
+            failures.join(", ")
+        )
+        .into());
     }
     Ok(())
 }

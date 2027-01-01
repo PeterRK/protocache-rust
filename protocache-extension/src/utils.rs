@@ -140,6 +140,7 @@ pub fn dump_json(message: &impl ReflectMessage, path: impl AsRef<Path>) -> Resul
         .use_proto_field_name(true)
         .skip_default_fields(false);
     dynamic.serialize_with_options(&mut serializer, &options)?;
+    std::io::Write::flush(&mut serializer.into_inner())?;
     Ok(())
 }
 

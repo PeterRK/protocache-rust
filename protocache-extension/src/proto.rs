@@ -503,7 +503,25 @@ mod tests {
     }
 
     #[test]
-    fn reports_schema_registration_failures_after_parse() {
+    fn reflection_honors_deprecation_from_raw_parser_options() {
+        let pool = load_descriptor_pool_from_proto(
+            r#"
+            syntax = "proto3";
+            message Root { int32 old = 1 [deprecated=true]; int32 current = 2 [deprecated=false]; }
+            message Gone { option deprecated = true; message Nested {} }
+        "#,
+            "retired.proto",
+        )
+        .unwrap();
+        let root = pool.find("Root").unwrap();
+        assert_eq!(root.fields.len(), 1);
+        assert_eq!(root.fields["current"].id, 1);
+        assert!(pool.find("Gone").is_none());
+        assert!(pool.find("Gone.Nested").is_none());
+    }
+
+    #[test]
+    fn reflects_sparse_historical_schemas() {
         let result = load_descriptor_pool_from_proto(
             r#"
             syntax = "proto3";
@@ -516,11 +534,9 @@ mod tests {
             "sparse.proto",
         );
 
-        assert!(matches!(
-            result,
-            Err(ProtoError::Register(
-                RegisterError::OverlySparseFieldIds { .. }
-            ))
-        ));
+        assert_eq!(
+            result.unwrap().find("demo.Sparse").unwrap().fields["z"].id,
+            19
+        );
     }
 }

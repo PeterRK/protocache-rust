@@ -8,7 +8,7 @@ use prost_types::{
     DescriptorProto, EnumDescriptorProto, FieldDescriptorProto, FileDescriptorProto,
     field_descriptor_proto::{Label, Type},
 };
-use protocache_extension::reflection::{DescriptorPool, FieldType};
+use protocache_extension::reflection::validate_write_shape;
 
 #[derive(Clone)]
 enum AliasTarget {
@@ -78,9 +78,8 @@ fn main() {
 }
 
 fn generate_response(request: &CodeGeneratorRequest) -> Result<CodeGeneratorResponse, String> {
-    let schema = validate_request(request)?;
     let extra = request.parameter.as_deref() == Some("extra");
-    let registry = build_registry(&request.proto_file, &schema);
+    let registry = build_registry(&request.proto_file);
     let files: HashSet<_> = request.file_to_generate.iter().cloned().collect();
     let mut response = CodeGeneratorResponse::default();
     let mut selected = Vec::new();
@@ -89,6 +88,12 @@ fn generate_response(request: &CodeGeneratorRequest) -> Result<CodeGeneratorResp
         let proto_name = proto.name.as_deref().unwrap_or_default();
         if !files.contains(proto_name) {
             continue;
+        }
+        if proto.syntax() != "proto3" {
+            return Err(format!("ProtoCache requires proto3: {proto_name}"));
+        }
+        for message in &proto.message_type {
+            validate_message(message, &registry, &package_prefix(proto.package()))?;
         }
         selected.push(proto);
         let content = generate_file(proto, &registry, OutputKind::Readonly)
@@ -186,7 +191,11 @@ fn generate_readonly_definitions(
         file: file.name(),
         kind: OutputKind::Readonly,
     };
-    for item in &file.enum_type {
+    for item in file
+        .enum_type
+        .iter()
+        .filter(|e| !e.options.as_ref().is_some_and(|o| o.deprecated()))
+    {
         let full = format!("{}.{}", package_prefix(file.package()), item.name());
         generate_enum(out, item, &registry.rust_types[&full], indent);
     }
@@ -204,13 +213,64 @@ fn generate_readonly_definitions(
     Ok(())
 }
 
-fn validate_request(request: &CodeGeneratorRequest) -> Result<DescriptorPool, String> {
-    let mut pool = DescriptorPool::default();
-    for file in &request.proto_file {
-        pool.register(file)
-            .map_err(|err| format!("schema validation failed: {err:?}"))?;
+fn validate_message(
+    message: &DescriptorProto,
+    registry: &Registry<'_>,
+    parent: &str,
+) -> Result<(), String> {
+    if message
+        .options
+        .as_ref()
+        .is_some_and(|o| o.deprecated() || o.map_entry())
+    {
+        return Ok(());
     }
-    Ok(pool)
+    let name = format!("{parent}.{}", message.name());
+    validate_write_shape(&name, message).map_err(|e| format!("schema validation failed: {e:?}"))?;
+    let mut numbers = HashSet::new();
+    let mut names = HashSet::new();
+    for field in &message.field {
+        if !numbers.insert(field.number()) || !names.insert(field.name()) {
+            return Err(format!(
+                "invalid or duplicate field in {name}: {}",
+                field.name()
+            ));
+        }
+        if field.options.as_ref().is_some_and(|o| o.deprecated()) {
+            continue;
+        }
+        let value = if let Some(entry) = registry.map_entries.get(field.type_name()) {
+            let [key, value] = entry.field.as_slice() else {
+                return Err(format!("invalid map entry in {name}"));
+            };
+            mutable_key_type(key)?;
+            value
+        } else {
+            field
+        };
+        match value.r#type.and_then(|t| Type::try_from(t).ok()) {
+            None | Some(Type::Group) => {
+                return Err(format!(
+                    "unsupported field type in {name}: {}",
+                    field.name()
+                ));
+            }
+            Some(Type::Message | Type::Enum)
+                if !registry.rust_types.contains_key(value.type_name()) =>
+            {
+                return Err(format!(
+                    "unavailable type {} in {name}.{}",
+                    value.type_name(),
+                    field.name()
+                ));
+            }
+            _ => {}
+        }
+    }
+    for nested in &message.nested_type {
+        validate_message(nested, registry, &name)?;
+    }
+    Ok(())
 }
 
 fn emit_error(message: &str) {
@@ -238,11 +298,15 @@ fn convert_ex_filename(name: &str) -> String {
     }
 }
 
-fn build_registry<'a>(files: &'a [FileDescriptorProto], schema: &DescriptorPool) -> Registry<'a> {
+fn build_registry(files: &[FileDescriptorProto]) -> Registry<'_> {
     let mut registry = Registry::default();
     for file in files {
         let package = file.package();
-        for item in &file.enum_type {
+        for item in file
+            .enum_type
+            .iter()
+            .filter(|e| !e.options.as_ref().is_some_and(|o| o.deprecated()))
+        {
             let full = format!("{}.{}", package_prefix(package), item.name());
             registry.packages.insert(full.clone(), package.to_owned());
             registry.rust_types.insert(
@@ -251,7 +315,7 @@ fn build_registry<'a>(files: &'a [FileDescriptorProto], schema: &DescriptorPool)
             );
         }
         for message in &file.message_type {
-            collect_message_types(&mut registry, schema, file, None, message);
+            collect_message_types(&mut registry, file, None, message);
         }
     }
     assign_unique_names(&mut registry);
@@ -361,7 +425,6 @@ fn assign_unique_names(registry: &mut Registry<'_>) {
 
 fn collect_message_types<'a>(
     registry: &mut Registry<'a>,
-    schema: &DescriptorPool,
     file: &FileDescriptorProto,
     parent: Option<&str>,
     message: &'a DescriptorProto,
@@ -372,9 +435,19 @@ fn collect_message_types<'a>(
     } else {
         format!("{}.{}", package_prefix(package), message.name())
     };
-    let Some(descriptor) = schema.find(full.trim_start_matches('.')) else {
-        return; // Deprecated messages are absent from the validated schema.
-    };
+    if message
+        .options
+        .as_ref()
+        .is_some_and(|o| o.deprecated() || o.map_entry())
+        || message
+            .field
+            .iter()
+            .all(|f| f.options.as_ref().is_some_and(|o| o.deprecated()))
+    {
+        return;
+    }
+    let is_alias =
+        matches!(message.field.as_slice(), [f] if f.name() == "_" && f.label() == Label::Repeated);
     registry.packages.insert(full.clone(), package.to_owned());
     registry
         .source_files
@@ -382,7 +455,7 @@ fn collect_message_types<'a>(
     registry.mutable_names.insert(full.clone(), String::new());
     registry.rust_types.insert(
         full.clone(),
-        flatten_name(&full, package, descriptor.is_alias(), parent.is_some()),
+        flatten_name(&full, package, is_alias, parent.is_some()),
     );
 
     for nested in &message.nested_type {
@@ -396,10 +469,14 @@ fn collect_message_types<'a>(
             registry.map_entries.insert(nested_full, nested);
             continue;
         }
-        collect_message_types(registry, schema, file, Some(&full), nested);
+        collect_message_types(registry, file, Some(&full), nested);
     }
 
-    for item in &message.enum_type {
+    for item in message
+        .enum_type
+        .iter()
+        .filter(|e| !e.options.as_ref().is_some_and(|o| o.deprecated()))
+    {
         let enum_full = format!("{full}.{}", item.name());
         registry
             .packages
@@ -409,10 +486,11 @@ fn collect_message_types<'a>(
             .insert(enum_full, item.name().to_owned());
     }
 
-    if descriptor.is_alias() {
-        let target = if descriptor.alias.is_map() {
+    if is_alias {
+        let field = &message.field[0];
+        let target = if registry.map_entries.contains_key(field.type_name()) {
             AliasTarget::Map
-        } else if descriptor.alias.value == FieldType::Bool {
+        } else if field.r#type() == Type::Bool {
             AliasTarget::BoolArray
         } else {
             AliasTarget::Array
@@ -596,7 +674,11 @@ fn generate_message(
         return Ok(());
     }
     if kind == OutputKind::Readonly {
-        for item in &message.enum_type {
+        for item in message
+            .enum_type
+            .iter()
+            .filter(|e| !e.options.as_ref().is_some_and(|o| o.deprecated()))
+        {
             let enum_full = format!("{full}.{}", item.name());
             generate_enum(out, item, &registry.rust_types[&enum_full], indent);
         }
@@ -912,7 +994,7 @@ fn generate_mutable_message(
     .unwrap();
     writeln!(
         out,
-        "{pad}        if let Some(words) = self.__view__.clean_words() {{"
+        "{pad}        if let Some(words) = self.__view__.clean_words().and_then({readonly_name}::Detect) {{"
     )
     .unwrap();
     writeln!(
@@ -993,7 +1075,7 @@ fn generate_mutable_message(
     .unwrap();
     writeln!(
         out,
-        "{pad}        {readonly_name}::Detect(field.object_words()?)"
+        "{pad}        if field.is_object_offset() {{ {readonly_name}::Detect(field.object_words()?) }} else {{ field.raw_words() }}"
     )
     .unwrap();
     writeln!(out, "{pad}    }}").unwrap();
@@ -1141,32 +1223,33 @@ fn write_message_detect_len(
 
     let fields = live_fields(message);
 
-    if fields.is_empty() {
-        writeln!(out, "{pad}        Some(view.len())").unwrap();
-    } else {
-        writeln!(out, "{pad}        let core = MessageView::new(words)?;").unwrap();
-
-        for field in fields.values().rev() {
-            if !field_needs_detect(field, registry) {
-                continue;
-            }
-            let field_id = field_const_name(field);
-            let detect_expr = field_detect_expr(field, registry, "field")?;
-            writeln!(
-                out,
-                "{pad}        if let Some(field) = core.field(Self::{field_id}) {{"
-            )
-            .unwrap();
-            writeln!(out, "{pad}            let mut end = view.len();").unwrap();
-            writeln!(out, "{pad}            protocache_core::detect_slice_end(words, {detect_expr}?, &mut end)?;").unwrap();
-            writeln!(out, "{pad}            if end > view.len() {{").unwrap();
-            writeln!(out, "{pad}                return Some(end);").unwrap();
-            writeln!(out, "{pad}            }}").unwrap();
-            writeln!(out, "{pad}        }}").unwrap();
+    let max_number = fields.last_key_value().expect("validated active message").0;
+    writeln!(out, "{pad}        let core = MessageView::new(words)?;").unwrap();
+    write!(out, "{pad}        if core.has_fields_after({max_number})").unwrap();
+    for field in &message.field {
+        if field.number() < *max_number && field.options.as_ref().is_some_and(|o| o.deprecated()) {
+            write!(out, " || core.has_field({})", field.number() - 1).unwrap();
         }
-
-        writeln!(out, "{pad}        Some(view.len())").unwrap();
     }
+    writeln!(out, " {{ return None; }}").unwrap();
+    for field in fields
+        .values()
+        .rev()
+        .filter(|f| field_needs_detect(f, registry))
+    {
+        let field_id = field_const_name(field);
+        let detect = field_detect_expr(field, registry, "field")?;
+        writeln!(out, "{pad}        if let Some(field) = core.field(Self::{field_id}).filter(|f| f.is_object_offset()) {{").unwrap();
+        writeln!(out, "{pad}            let mut end = view.len();").unwrap();
+        writeln!(
+            out,
+            "{pad}            protocache_core::detect_slice_end(words, {detect}?, &mut end)?;"
+        )
+        .unwrap();
+        writeln!(out, "{pad}            return Some(end);").unwrap();
+        writeln!(out, "{pad}        }}").unwrap();
+    }
+    writeln!(out, "{pad}        Some(view.len())").unwrap();
     writeln!(out, "{pad}    }}").unwrap();
     Ok(())
 }
@@ -1244,7 +1327,9 @@ fn singular_detect_expr(
         Type::String | Type::Bytes => format!("{var}.detect_string()"),
         Type::Message => {
             let rust_type = rust_type_name(registry, field.type_name())?;
-            format!("{rust_type}::Detect({var}.object_words()?)")
+            format!(
+                "if {var}.is_object_offset() {{ {rust_type}::Detect({var}.object_words()?) }} else {{ {var}.raw_words() }}"
+            )
         }
         other => return Err(format!("unsupported detect type: {other:?}")),
     })
@@ -1683,6 +1768,7 @@ mod tests {
     fn emits_only_requested_files_and_readonly_without_extra_parameter() {
         let dependency = FileDescriptorProto {
             name: Some("dependency.proto".to_owned()),
+            syntax: Some("proto3".into()),
             message_type: vec![DescriptorProto {
                 name: Some("Dependency".to_owned()),
                 field: vec![field("value", 1, Label::Optional, Type::Int32, None)],
@@ -1718,6 +1804,7 @@ mod tests {
             file_to_generate: vec!["invalid.proto".to_owned()],
             proto_file: vec![FileDescriptorProto {
                 name: Some("invalid.proto".to_owned()),
+                syntax: Some("proto3".into()),
                 message_type: vec![DescriptorProto {
                     name: Some("Alias".to_owned()),
                     field: vec![field("_", 1, Label::Repeated, Type::Int32, None), old],
@@ -1741,6 +1828,7 @@ mod tests {
             parameter: Some("extra".to_owned()),
             proto_file: vec![FileDescriptorProto {
                 name: Some("invalid.proto".to_owned()),
+                syntax: Some("proto3".into()),
                 message_type: vec![DescriptorProto {
                     name: Some("Empty".to_owned()),
                     ..DescriptorProto::default()
@@ -1880,6 +1968,7 @@ mod tests {
 
         FileDescriptorProto {
             name: Some("schemas/complex.proto".to_owned()),
+            syntax: Some("proto3".into()),
             package: Some("demo.nested".to_owned()),
             enum_type: vec![EnumDescriptorProto {
                 name: Some("Mode".to_owned()),

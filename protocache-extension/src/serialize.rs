@@ -73,7 +73,24 @@ fn encode_dynamic_message(
     buffer: &mut Buffer,
 ) -> Result<Unit, MutableError> {
     let descriptor = message.descriptor();
-    if let Some(alias) = alias_field(&descriptor)? {
+    let proto = descriptor.descriptor_proto();
+    if crate::reflection::is_deprecated_message(proto.options.as_ref()) {
+        return Err(MutableError::SerializeFailed {
+            descriptor: descriptor.full_name().to_owned(),
+            field: "<schema>".to_owned(),
+        });
+    }
+    let alias =
+        crate::reflection::validate_write_shape(descriptor.full_name(), proto).map_err(|_| {
+            MutableError::SerializeFailed {
+                descriptor: descriptor.full_name().to_owned(),
+                field: "<schema>".to_owned(),
+            }
+        })?;
+    if let Some(alias) = alias {
+        let alias = descriptor
+            .get_field(alias.number() as u32)
+            .expect("descriptor owns its alias field");
         return encode_field_value(
             descriptor.full_name(),
             alias.name(),
@@ -88,18 +105,23 @@ fn encode_dynamic_message(
     let max_number = ordered_fields
         .first()
         .map_or(0, |field| field.number() as usize);
-    if max_number == 0 || max_number > 12 + 25 * 255 {
-        return Err(MutableError::SerializeFailed {
-            descriptor: descriptor.full_name().to_owned(),
-            field: "<field-numbers>".to_owned(),
-        });
-    }
     let last = buffer.len();
     let mut fields = vec![Unit::empty(); max_number];
     for field in ordered_fields {
-        if crate::reflection::is_deprecated_field(field.field_descriptor_proto())
-            || !message.has_field(&field)
+        if crate::reflection::is_deprecated_field(field.field_descriptor_proto()) {
+            continue;
+        }
+        if field.is_map()
+            && let Kind::Message(entry) = field.kind()
+            && entry.map_entry_key_field().kind() == Kind::Bool
         {
+            return Err(type_mismatch(
+                descriptor.full_name(),
+                field.name(),
+                "supported map key",
+            ));
+        }
+        if !message.has_field(&field) {
             continue;
         }
         let mut unit = encode_field_value(
@@ -268,6 +290,13 @@ fn encode_map_field(
     entries: &std::collections::HashMap<ReflectMapKey, ReflectValue>,
     buffer: &mut Buffer,
 ) -> Result<Unit, MutableError> {
+    if *key_kind == Kind::Bool {
+        return Err(type_mismatch(
+            descriptor_name,
+            field_name,
+            "supported map key",
+        ));
+    }
     let items = entries.iter().collect::<Vec<_>>();
     let key_bytes = items
         .iter()
@@ -362,15 +391,6 @@ fn encode_map_key(
             "supported map key",
         )),
     }
-}
-
-fn alias_field(descriptor: &MessageDescriptor) -> Result<Option<FieldDescriptor>, MutableError> {
-    crate::reflection::alias_field(descriptor.full_name(), descriptor.descriptor_proto())
-        .map(|field| field.and_then(|field| descriptor.get_field(field.number() as u32)))
-        .map_err(|_| MutableError::SerializeFailed {
-            descriptor: descriptor.full_name().to_owned(),
-            field: "_".to_owned(),
-        })
 }
 
 fn type_mismatch(descriptor: &str, field: &str, expected: &'static str) -> MutableError {
