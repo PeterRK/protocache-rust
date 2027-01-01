@@ -427,6 +427,26 @@ impl<'a> MessageView<'a> {
         self.field(id).is_some()
     }
 
+    /// Detects a message's complete extent using its schema-declared object fields.
+    /// Pass field IDs in ascending order so canonical payloads at the end of
+    /// the enclosing slice can be recognized on the first external field.
+    pub fn detect_objects(
+        self,
+        object_ids: &[usize],
+        mut detect: impl FnMut(usize, FieldView<'a>) -> Option<&'a [u32]>,
+    ) -> Option<usize> {
+        let mut end = Self::detect_len(self.words)?;
+        for &id in object_ids.iter().rev() {
+            if let Some(field) = self.field(id).filter(|f| f.is_object_offset()) {
+                detect_slice_end(self.words, detect(id, field)?, &mut end)?;
+                if end == self.words.len() {
+                    break;
+                }
+            }
+        }
+        Some(end)
+    }
+
     /// Returns a raw field view for zero-based `id`.
     #[inline(always)]
     pub fn field(self, id: usize) -> Option<FieldView<'a>> {

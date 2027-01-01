@@ -61,3 +61,16 @@ message NewEnvelope {
   int32 padding = 12;
   string appended = 13;
 }
+
+message Branches { repeated Branch _ = 1; }
+message Branch { int32 value = 1; Branches children = 2; }
+message Presence { optional int32 value = 1; }
+message TextPair { string first = 1; string second = 2; }
+message TextEnvelope { TextPair child = 1; int32 marker = 2; }
+message type {
+  int32 HasField = 1;
+  int32 default = 3;
+  int32 value = 4;
+  int32 VALUE_FIELD_ID = 5;
+  string _view__ = 6;
+}

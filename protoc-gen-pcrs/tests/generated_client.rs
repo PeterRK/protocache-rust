@@ -70,7 +70,7 @@ fn generated_names_and_recursive_messages_compile_and_roundtrip() {
         let mut other = OtherMutable::New();
         *other.local().value() = 71;
         let words = other.SerializeWords().unwrap();
-        let local: app::inner::Common<'_> = app::other::Other::FromWords(&words).unwrap().local().unwrap();
+        let local: app::inner::Common<'_> = app::r#type::self_::Other::FromWords(&words).unwrap().local().unwrap();
         assert_eq!(local.value(), 71);
     "#);
     fs::write(src.join("main.rs"), client).unwrap();
@@ -98,6 +98,22 @@ fn validates_selected_schemas_and_references_across_imports() {
     .unwrap();
     for (syntax, declaration, error) in [
         ("proto3", "message Root { dep.Available value = 1; }", None),
+        ("proto3", "message Root { optional int32 value = 1; }", None),
+        (
+            "proto3",
+            "message Loop { repeated Loop _ = 1; }",
+            Some("recursive container alias"),
+        ),
+        (
+            "proto3",
+            "message A { map<string, B> _ = 1; } message B { repeated A _ = 1; }",
+            Some("recursive container alias"),
+        ),
+        (
+            "proto3",
+            "message A { repeated B _ = 1; } message B { A children = 1; }",
+            None,
+        ),
         (
             "proto3",
             "message Root { option deprecated=true; message Empty {} }",

@@ -10,6 +10,8 @@ use prost_types::{
 };
 use protocache_extension::reflection::validate_write_shape;
 
+const SUPPORTED_FEATURES: u64 = code_generator_response::Feature::Proto3Optional as u64;
+
 #[derive(Clone)]
 enum AliasTarget {
     BoolArray,
@@ -21,10 +23,13 @@ enum AliasTarget {
 struct Registry<'a> {
     rust_types: HashMap<String, String>,
     packages: HashMap<String, String>,
+    module_names: HashMap<String, String>,
     source_files: HashMap<String, String>,
     mutable_names: HashMap<String, String>,
     map_entries: HashMap<String, &'a DescriptorProto>,
     aliases: HashMap<String, AliasTarget>,
+    alias_values: HashMap<String, &'a str>,
+    recursive_aliases: HashSet<String>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -81,7 +86,10 @@ fn generate_response(request: &CodeGeneratorRequest) -> Result<CodeGeneratorResp
     let extra = request.parameter.as_deref() == Some("extra");
     let registry = build_registry(&request.proto_file);
     let files: HashSet<_> = request.file_to_generate.iter().cloned().collect();
-    let mut response = CodeGeneratorResponse::default();
+    let mut response = CodeGeneratorResponse {
+        supported_features: Some(SUPPORTED_FEATURES),
+        ..Default::default()
+    };
     let mut selected = Vec::new();
 
     for proto in &request.proto_file {
@@ -141,7 +149,7 @@ fn generate_bundle(
     files.sort_by_key(|file| file.name());
     for file in &files {
         let mut module = &mut root;
-        for part in file.package().split('.').filter(|part| !part.is_empty()) {
+        for part in registry.module_path(file.package()) {
             module = module.children.entry(part).or_default();
         }
         module.files.push(file);
@@ -248,6 +256,13 @@ fn validate_message(
         } else {
             field
         };
+        if registry.recursive_aliases.contains(value.type_name()) {
+            return Err(format!(
+                "recursive container alias {} in {name}.{}",
+                value.type_name(),
+                field.name()
+            ));
+        }
         match value.r#type.and_then(|t| Type::try_from(t).ok()) {
             None | Some(Type::Group) => {
                 return Err(format!(
@@ -276,7 +291,7 @@ fn validate_message(
 fn emit_error(message: &str) {
     let response = CodeGeneratorResponse {
         error: Some(message.to_owned()),
-        supported_features: None,
+        supported_features: Some(SUPPORTED_FEATURES),
         file: Vec::new(),
     };
     let mut output = Vec::new();
@@ -299,7 +314,10 @@ fn convert_ex_filename(name: &str) -> String {
 }
 
 fn build_registry(files: &[FileDescriptorProto]) -> Registry<'_> {
-    let mut registry = Registry::default();
+    let mut registry = Registry {
+        module_names: package_module_names(files),
+        ..Default::default()
+    };
     for file in files {
         let package = file.package();
         for item in file
@@ -318,32 +336,108 @@ fn build_registry(files: &[FileDescriptorProto]) -> Registry<'_> {
             collect_message_types(&mut registry, file, None, message);
         }
     }
+    // Each container alias has one value type. Follow only uninterrupted alias
+    // chains. A regular message gives recursion a concrete Rust type.
+    let mut checked = HashSet::new();
+    for start in registry.alias_values.keys() {
+        let mut path = HashSet::new();
+        let mut name = start.as_str();
+        while let Some(&next) = registry.alias_values.get(name) {
+            if checked.contains(name) || !path.insert(name) {
+                if path.contains(name) || registry.recursive_aliases.contains(name) {
+                    registry
+                        .recursive_aliases
+                        .extend(path.iter().map(|&s| s.to_owned()));
+                }
+                break;
+            }
+            name = next;
+        }
+        checked.extend(path);
+    }
     assign_unique_names(&mut registry);
     registry
+}
+
+// These names are imported or used unqualified by readonly bindings.
+const RUNTIME_NAMES: &[&str] = &[
+    "ArrayView",
+    "BoolArray",
+    "EnumValue",
+    "FieldDecode",
+    "FieldView",
+    "MapView",
+    "MessageView",
+    "ScalarArray",
+    "StringView",
+    "ViewArray",
+    "ViewMap",
+    "Option",
+    "Result",
+    "Box",
+    "Vec",
+    "String",
+    "usize",
+    "i32",
+    "u32",
+    "i64",
+    "u64",
+    "u8",
+    "f32",
+    "f64",
+    "bool",
+    "str",
+    "protocache_core",
+];
+
+fn package_prefixes(package: &str) -> impl Iterator<Item = &str> {
+    package
+        .match_indices('.')
+        .map(|(end, _)| &package[..end])
+        .chain(std::iter::once(package))
+        .filter(|prefix| !prefix.is_empty())
+}
+
+impl Registry<'_> {
+    fn module_path<'a>(&'a self, package: &str) -> Vec<&'a str> {
+        package_prefixes(package)
+            .map(|prefix| self.module_names[prefix].as_str())
+            .collect()
+    }
+}
+
+fn package_module_names(files: &[FileDescriptorProto]) -> HashMap<String, String> {
+    let mut children = BTreeMap::<&str, HashSet<&str>>::new();
+    for file in files {
+        for prefix in package_prefixes(file.package()) {
+            let (parent, part) = prefix.rsplit_once('.').unwrap_or(("", prefix));
+            children.entry(parent).or_default().insert(part);
+        }
+    }
+    let mut modules = HashMap::new();
+    for (parent, parts) in children {
+        for &part in &parts {
+            let mut name = rust_member_name(part, parts.iter().copied());
+            if RUNTIME_NAMES.contains(&part) {
+                name.push('_');
+                while parts.contains(name.as_str()) {
+                    name.push('_');
+                }
+            }
+            let full = if parent.is_empty() {
+                part.to_owned()
+            } else {
+                format!("{parent}.{part}")
+            };
+            modules.insert(full, name);
+        }
+    }
+    modules
 }
 
 // Preserve existing names unless two protobuf definitions share a Rust name.
 // Reserve all original names before assigning deterministic alternatives.
 fn assign_unique_names(registry: &mut Registry<'_>) {
-    // These names are imported or used unqualified by readonly bindings.
-    const RUNTIME_NAMES: &[&str] = &[
-        "ArrayView",
-        "BoolArray",
-        "EnumValue",
-        "FieldDecode",
-        "FieldView",
-        "MapView",
-        "MessageView",
-        "ScalarArray",
-        "StringView",
-        "ViewArray",
-        "ViewMap",
-        "Option",
-        "Result",
-        "Box",
-        "Vec",
-        "String",
-    ];
     let mut groups = BTreeMap::<(String, String), Vec<String>>::new();
     for (full, name) in &registry.rust_types {
         groups
@@ -351,14 +445,31 @@ fn assign_unique_names(registry: &mut Registry<'_>) {
             .or_default()
             .push(full.clone());
     }
+    let module_names: HashSet<_> = registry
+        .module_names
+        .iter()
+        .map(|(path, name)| {
+            (
+                path.rsplit_once('.')
+                    .map_or("", |(parent, _)| parent)
+                    .to_owned(),
+                name.clone(),
+            )
+        })
+        .collect();
     let mut reserved = groups.keys().cloned().collect::<HashSet<_>>();
+    reserved.extend(module_names.iter().cloned());
     for package in registry.packages.values() {
         for name in RUNTIME_NAMES {
             reserved.insert((package.clone(), (*name).to_owned()));
         }
     }
     for ((package, default_name), mut types) in groups {
-        if types.len() < 2 && !RUNTIME_NAMES.contains(&default_name.as_str()) {
+        if types.len() < 2
+            && !RUNTIME_NAMES.contains(&default_name.as_str())
+            && rust_member_name(&default_name, std::iter::empty()) == default_name
+            && !module_names.contains(&(package.clone(), default_name.clone()))
+        {
             continue;
         }
         types.sort();
@@ -389,7 +500,10 @@ fn assign_unique_names(registry: &mut Registry<'_>) {
             if package.is_empty() {
                 Some(name.clone())
             } else {
-                package.split('.').next().map(str::to_owned)
+                registry
+                    .module_path(package)
+                    .first()
+                    .map(|s| (*s).to_owned())
             }
         })
         .collect::<HashSet<_>>();
@@ -495,6 +609,16 @@ fn collect_message_types<'a>(
         } else {
             AliasTarget::Array
         };
+        let value = registry
+            .map_entries
+            .get(field.type_name())
+            .and_then(|entry| entry.field.get(1))
+            .unwrap_or(field);
+        if value.r#type() == Type::Message {
+            registry
+                .alias_values
+                .insert(full.clone(), value.type_name());
+        }
         registry.aliases.insert(full, target);
     }
 }
@@ -520,7 +644,7 @@ fn generate_file(
     }
 
     if kind == OutputKind::Readonly && !file.package().is_empty() {
-        for part in file.package().split('.') {
+        for part in registry.module_path(file.package()) {
             writeln!(&mut out, "pub mod {part} {{").unwrap();
         }
         out.push('\n');
@@ -564,7 +688,7 @@ fn generate_file(
     }
 
     if kind == OutputKind::Readonly && !file.package().is_empty() {
-        for part in file.package().split('.').rev() {
+        for part in registry.module_path(file.package()).into_iter().rev() {
             writeln!(&mut out, "}} // mod {part}").unwrap();
         }
     }
@@ -847,6 +971,57 @@ fn live_fields(message: &DescriptorProto) -> BTreeMap<i32, &FieldDescriptorProto
         .collect()
 }
 
+struct FieldNames {
+    getter: String,
+    constant: String,
+}
+
+fn field_names(fields: &BTreeMap<i32, &FieldDescriptorProto>) -> BTreeMap<i32, FieldNames> {
+    let mut occupied: HashSet<String> = [
+        "FromWords",
+        "HasField",
+        "Detect",
+        "DetectLen",
+        "New",
+        "EncodeToUnit",
+        "SerializeWords",
+        "SerializeIntoBuffer",
+        "default",
+        "decode",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let mut names = BTreeMap::new();
+    for (&number, field) in fields {
+        let base = format!("{}_FIELD_ID", field.name().to_ascii_uppercase());
+        let mut constant = base.clone();
+        if !occupied.insert(constant.clone()) {
+            constant = format!("{base}_{number}");
+            occupied.insert(constant.clone());
+        }
+        names.insert(
+            number,
+            FieldNames {
+                constant,
+                getter: String::new(),
+            },
+        );
+    }
+    let original: HashSet<_> = fields.values().map(|f| f.name()).collect();
+    for (number, field) in fields {
+        let mut getter = rust_member_name(field.name(), original.iter().copied());
+        if occupied.contains(&getter) {
+            while occupied.contains(&getter) || original.contains(getter.as_str()) {
+                getter.push('_');
+            }
+        }
+        occupied.insert(getter.clone());
+        names.get_mut(number).unwrap().getter = getter;
+    }
+    names
+}
+
 fn generate_regular_message(
     out: &mut String,
     registry: &Context<'_, '_>,
@@ -897,18 +1072,19 @@ fn generate_regular_message(
     out.push('\n');
 
     let fields = live_fields(message);
+    let names = field_names(&fields);
     for field in fields.values() {
         writeln!(
             out,
-            "{pad}    pub const {}_FIELD_ID: usize = {};",
-            field.name().to_ascii_uppercase(),
+            "{pad}    pub const {}: usize = {};",
+            names[&field.number()].constant,
             field.number() - 1
         )
         .unwrap();
     }
     out.push('\n');
     for field in fields.values() {
-        generate_getter(out, registry, message, field, indent)?;
+        generate_getter(out, registry, &names[&field.number()], field, indent)?;
     }
     writeln!(out, "{pad}}}\n").unwrap();
     writeln!(out, "{pad}impl<'a> FieldDecode<'a> for {rust_name}<'a> {{").unwrap();
@@ -935,6 +1111,7 @@ fn generate_mutable_message(
     let readonly_name = rust_type_name(registry, full)?;
 
     let fields = live_fields(message);
+    let names = field_names(&fields);
     let max_id = fields.keys().last().copied().unwrap_or(0);
     let accessed_words = (max_id + 63) / 64;
 
@@ -942,7 +1119,7 @@ fn generate_mutable_message(
     writeln!(out, "{pad}pub struct {mutable_name}<'a> {{").unwrap();
     writeln!(
         out,
-        "{pad}    __view__: MutableMessage<'a, {max_id}, {accessed_words}>,"
+        "{pad}    source_view: MutableMessage<'a, {max_id}, {accessed_words}>,"
     )
     .unwrap();
     for field in fields.values() {
@@ -957,34 +1134,18 @@ fn generate_mutable_message(
     writeln!(out, "{pad}}}\n").unwrap();
 
     writeln!(out, "{pad}impl<'a> {mutable_name}<'a> {{").unwrap();
-    let mut object_ids_name = String::from("__OBJECT_IDS");
-    if fields.values().any(|f| f.r#type() == Type::Message) {
-        while fields.values().any(|f| f.name() == object_ids_name) {
-            object_ids_name.push('_');
-        }
-        let ids: Vec<_> = fields
-            .values()
-            .filter(|f| field_needs_detect(f, registry))
-            .map(|f| f.number() - 1)
-            .collect();
-        writeln!(
-            out,
-            "{pad}    const {object_ids_name}: &'static [usize] = &{ids:?};"
-        )
-        .unwrap();
-    }
     writeln!(out, "{pad}    pub fn New() -> Self {{ Self::default() }}").unwrap();
     writeln!(
         out,
         "{pad}    pub fn FromWords(words: &'a [u32]) -> Option<Self> {{"
     )
     .unwrap();
-    writeln!(out, "{pad}        Some(Self {{ __view__: MutableMessage::from_words(words)?, ..Self::default() }})").unwrap();
+    writeln!(out, "{pad}        Some(Self {{ source_view: MutableMessage::from_words(words)?, ..Self::default() }})").unwrap();
     writeln!(out, "{pad}    }}").unwrap();
     writeln!(out, "{pad}    /// Reports field presence in the original source. Reload the serialized words to observe edits.").unwrap();
     writeln!(
         out,
-        "{pad}    pub fn HasField(&self, id: usize) -> bool {{ self.__view__.has_field(id) }}"
+        "{pad}    pub fn HasField(&self, id: usize) -> bool {{ self.source_view.has_field(id) }}"
     )
     .unwrap();
     writeln!(
@@ -994,7 +1155,7 @@ fn generate_mutable_message(
     .unwrap();
     writeln!(
         out,
-        "{pad}        if let Some(words) = self.__view__.clean_words().and_then({readonly_name}::Detect) {{"
+        "{pad}        if let Some(words) = self.source_view.clean_words().and_then({readonly_name}::Detect) {{"
     )
     .unwrap();
     writeln!(
@@ -1010,10 +1171,10 @@ fn generate_mutable_message(
     )
     .unwrap();
     for field in fields.values().rev() {
-        let field_id = field_const_name(field);
+        let field_id = &names[&field.number()].constant;
         writeln!(
             out,
-            "{pad}        self.__view__.serialize_field({readonly_name}::{field_id}, &self._{}, buffer, &mut parts[{readonly_name}::{field_id}])?;",
+            "{pad}        self.source_view.serialize_field({readonly_name}::{field_id}, &self._{}, buffer, &mut parts[{readonly_name}::{field_id}])?;",
             field.name()
         )
         .unwrap();
@@ -1046,11 +1207,10 @@ fn generate_mutable_message(
         generate_mutable_getter(
             out,
             registry,
-            message,
+            &names[&field.number()],
             field,
             indent,
             &readonly_name,
-            &object_ids_name,
         )?;
     }
     writeln!(out, "{pad}}}\n").unwrap();
@@ -1091,7 +1251,7 @@ fn generate_mutable_message(
     } else {
         writeln!(
             out,
-            "{pad}    fn is_dirty(&self) -> bool {{ self.__view__.has_any_accessed() }}"
+            "{pad}    fn is_dirty(&self) -> bool {{ self.source_view.has_any_accessed() }}"
         )
         .unwrap();
     }
@@ -1108,15 +1268,14 @@ fn generate_mutable_message(
 fn generate_mutable_getter(
     out: &mut String,
     registry: &Context<'_, '_>,
-    message: &DescriptorProto,
+    names: &FieldNames,
     field: &FieldDescriptorProto,
     indent: usize,
     readonly_name: &str,
-    object_ids_name: &str,
 ) -> Result<(), String> {
     let pad = "    ".repeat(indent);
-    let name = rust_member_name(field.name(), message.field.iter().map(|f| f.name()));
-    let field_id = field_const_name(field);
+    let name = &names.getter;
+    let field_id = &names.constant;
     writeln!(
         out,
         "{pad}    pub fn {name}(&mut self) -> {} {{",
@@ -1124,19 +1283,13 @@ fn generate_mutable_getter(
     )
     .unwrap();
     let storage = field.name();
-    let access = if field.r#type() == Type::Message {
-        format!(
-            "get_object_field({readonly_name}::{field_id}, &mut self._{storage}, Self::{object_ids_name})"
-        )
-    } else {
-        format!("get_field({readonly_name}::{field_id}, &mut self._{storage})")
-    };
+    let access = format!("get_field({readonly_name}::{field_id}, &mut self._{storage})");
     let suffix = if field.label() != Label::Repeated && field.r#type() == Type::Message {
         ".get_mut()"
     } else {
         ""
     };
-    writeln!(out, "{pad}        self.__view__.{access}{suffix}").unwrap();
+    writeln!(out, "{pad}        self.source_view.{access}{suffix}").unwrap();
     writeln!(out, "{pad}    }}\n").unwrap();
     Ok(())
 }
@@ -1219,7 +1372,6 @@ fn write_message_detect_len(
         "{pad}    fn DetectLen(words: &'a [u32]) -> Option<usize> {{"
     )
     .unwrap();
-    writeln!(out, "{pad}        let view = MessageView::detect(words)?;").unwrap();
 
     let fields = live_fields(message);
 
@@ -1232,24 +1384,26 @@ fn write_message_detect_len(
         }
     }
     writeln!(out, " {{ return None; }}").unwrap();
-    for field in fields
+    let objects: Vec<_> = fields
         .values()
-        .rev()
         .filter(|f| field_needs_detect(f, registry))
-    {
-        let field_id = field_const_name(field);
-        let detect = field_detect_expr(field, registry, "field")?;
-        writeln!(out, "{pad}        if let Some(field) = core.field(Self::{field_id}).filter(|f| f.is_object_offset()) {{").unwrap();
-        writeln!(out, "{pad}            let mut end = view.len();").unwrap();
+        .collect();
+    if objects.is_empty() {
+        writeln!(out, "{pad}        MessageView::detect_len(words)").unwrap();
+    } else {
+        let ids: Vec<_> = objects.iter().map(|f| f.number() - 1).collect();
         writeln!(
             out,
-            "{pad}            protocache_core::detect_slice_end(words, {detect}?, &mut end)?;"
+            "{pad}        core.detect_objects(&{ids:?}, |id, field| match id {{"
         )
         .unwrap();
-        writeln!(out, "{pad}            return Some(end);").unwrap();
-        writeln!(out, "{pad}        }}").unwrap();
+        for field in objects {
+            let detect = field_detect_expr(field, registry, "field")?;
+            writeln!(out, "{pad}            {} => {detect},", field.number() - 1).unwrap();
+        }
+        writeln!(out, "{pad}            _ => unreachable!(),").unwrap();
+        writeln!(out, "{pad}        }})").unwrap();
     }
-    writeln!(out, "{pad}        Some(view.len())").unwrap();
     writeln!(out, "{pad}    }}").unwrap();
     Ok(())
 }
@@ -1410,13 +1564,13 @@ fn mutable_value_type(
 fn generate_getter(
     out: &mut String,
     registry: &Context<'_, '_>,
-    message: &DescriptorProto,
+    names: &FieldNames,
     field: &FieldDescriptorProto,
     indent: usize,
 ) -> Result<(), String> {
     let pad = "    ".repeat(indent);
-    let name = rust_member_name(field.name(), message.field.iter().map(|f| f.name()));
-    let field_id = field_const_name(field);
+    let name = &names.getter;
+    let field_id = &names.constant;
 
     if is_map_field(field, registry) {
         let return_ty = map_view_return(field, registry)?;
@@ -1441,12 +1595,12 @@ fn generate_getter(
                 "{pad}    pub fn {name}(self) -> Option<{return_ty}> {{"
             )
             .unwrap();
-            writeln!(
-                out,
-                "{pad}        {}",
+            let expr = if field.r#type() == Type::Bool {
+                format!("self.view.bools(Self::{field_id})")
+            } else {
                 repeated_scalar_expr(field, &format!("self.view.array(Self::{field_id})?"))?
-            )
-            .unwrap();
+            };
+            writeln!(out, "{pad}        {expr}").unwrap();
             writeln!(out, "{pad}    }}\n").unwrap();
             return Ok(());
         }
@@ -1548,12 +1702,6 @@ fn repeated_scalar_type(field: &FieldDescriptorProto) -> Option<String> {
 }
 
 fn repeated_scalar_expr(field: &FieldDescriptorProto, array_expr: &str) -> Result<String, String> {
-    if field.r#type() == Type::Bool {
-        return Ok(format!(
-            "self.view.bools(Self::{})",
-            field_const_name(field)
-        ));
-    }
     let ty = scalar_type(field.r#type())
         .ok_or_else(|| format!("unsupported repeated scalar type: {:?}", field.r#type()))?;
     Ok(format!("{array_expr}.scalars::<{ty}>()"))
@@ -1637,7 +1785,7 @@ fn rust_type_name(registry: &Context<'_, '_>, full_name: &str) -> Result<String,
         "super::".repeat(package_depth(registry.package))
     };
     if !package.is_empty() {
-        path.push_str(&package.replace('.', "::"));
+        path.push_str(&registry.module_path(package).join("::"));
         path.push_str("::");
     }
     path.push_str(name);
@@ -1694,10 +1842,6 @@ fn is_map_field(field: &FieldDescriptorProto, registry: &Context<'_, '_>) -> boo
     field.label() == Label::Repeated
         && field.r#type() == Type::Message
         && registry.map_entries.contains_key(field.type_name())
-}
-
-fn field_const_name(field: &FieldDescriptorProto) -> String {
-    format!("{}_FIELD_ID", field.name().to_ascii_uppercase())
 }
 
 #[cfg(test)]

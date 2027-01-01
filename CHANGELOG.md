@@ -17,6 +17,12 @@ file. The project follows Semantic Versioning.
 
 ### Fixed
 
+- Advertise proto3 optional support to `protoc`. Disambiguate Rust keywords and
+  generated member names, and diagnose recursive container aliases during generation.
+- Detect the end of messages produced by older writers with out-of-order child
+  payloads. Regenerated mutable getters read their own field directly, including
+  in messages with many object fields.
+
 - Bound clean nested message copies during mutable writeback for regenerated
   bindings, including array elements and map values.
 - Reject schemas with zero active fields or excessive gaps during generation

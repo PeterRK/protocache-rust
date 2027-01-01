@@ -128,7 +128,88 @@ fn check_unknown_tail() {
     );
 }
 
+fn check_optional_presence() {
+    use app::inner::Presence;
+    let id = Presence::VALUE_FIELD_ID;
+    assert!(!Presence::FromWords(&[0]).unwrap().HasField(id));
+    // Field 1 has a one-word slot containing an explicitly encoded zero.
+    let input = [0x100, 0];
+    let view = Presence::FromWords(&input).unwrap();
+    assert!(view.HasField(id));
+    assert_eq!(view.value(), 0);
+    let mut value = PresenceMutable::FromWords(&input).unwrap();
+    assert_eq!(value.SerializeWords().unwrap(), input);
+    *value.value() = 0;
+    assert!(value.HasField(id));
+    let words = value.SerializeWords().unwrap();
+    assert!(!Presence::FromWords(&words).unwrap().HasField(id));
+}
+
+fn check_legacy_payload_order() {
+    use app::inner::{TextEnvelope, TextPair};
+    assert!(TextPair::Detect(&[0x100, u32::MAX]).is_none());
+    let mut root = TextEnvelopeMutable::New();
+    *root.child().first() = "first long string in physical order".into();
+    *root.child().second() = "second long string in physical order".into();
+    *root.marker() = 7;
+    let mut words = root.SerializeWords().unwrap();
+    let view = protocache_core::MessageView::new(&words).unwrap();
+    let child_len = view.field(0).unwrap().object_words().unwrap().len();
+    let start = words.len() - child_len;
+    // Legacy low-level writers could store the second field's payload first.
+    // Offsets are relative to each field's own cell.
+    let first = words[start + 1];
+    let second = words[start + 2];
+    assert_eq!((first & 3, second & 3), (3, 3));
+    words[start + 1] = second + 4;
+    words[start + 2] = first - 4;
+    let size = words.len();
+    words.extend_from_slice(&[111, 222, 333]);
+    assert_eq!(TextPair::Detect(&words[start..]).unwrap().len(), child_len);
+    assert_eq!(TextEnvelope::Detect(&words).unwrap().len(), size);
+    for access_child in [false, true] {
+        let mut restored = TextEnvelopeMutable::FromWords(&words).unwrap();
+        if access_child {
+            let _ = restored.child();
+        }
+        *restored.marker() = 8;
+        let encoded = restored.SerializeWords().unwrap();
+        assert_eq!(encoded.len(), size);
+        let view = TextEnvelope::FromWords(&encoded).unwrap();
+        assert_eq!(view.marker(), 8);
+        let child = view.child().unwrap();
+        assert_eq!(child.first(), Some("second long string in physical order"));
+        assert_eq!(child.second(), Some("first long string in physical order"));
+    }
+}
+
 fn main() {
+    let mut branch = BranchMutable::New();
+    let mut leaf = BranchMutable::New();
+    *leaf.value() = 42;
+    branch.children().push(leaf);
+    let words = branch.SerializeWords().unwrap();
+    let children = app::inner::Branch::FromWords(&words)
+        .unwrap()
+        .children()
+        .unwrap();
+    assert_eq!(children.values().get(0).unwrap().value(), 42);
+
+    check_optional_presence();
+    check_legacy_payload_order();
+    let mut colliding = type_2Mutable::New();
+    *colliding.HasField_() = 17;
+    *colliding.default_() = 23;
+    *colliding.VALUE_FIELD_ID_() = 29;
+    *colliding._view__() = "value".into();
+    let words = colliding.SerializeWords().unwrap();
+    let view = app::inner::type_2::FromWords(&words).unwrap();
+    assert!(view.HasField(app::inner::type_2::HASFIELD_FIELD_ID));
+    assert_eq!(
+        (view.HasField_(), view.default_(), view.VALUE_FIELD_ID_()),
+        (17, 23, 29)
+    );
+    assert_eq!(view._view__(), Some("value"));
     check_unknown_tail();
     for count in [1, 4, 16, 64, 128] {
         check_nested_writeback(count);

@@ -147,6 +147,12 @@ rules even for a default-valued message, which encodes as one zero word.
 To retire an alias, deprecate the message containing its sole `_` field.
 Reflection accepts empty and sparse historical declarations.
 
+The generator accepts explicit proto3 `optional` fields. `HasField(id)` can
+distinguish an encoded zero from an absent slot. Writing a materialized scalar
+at its default value can omit the slot. Recursive message references are
+supported. A cycle made entirely of array or map aliases is rejected during
+generation.
+
 Append fields above the highest previously published number. Gaps and retired
 numbers remain reserved. Regenerated mutable bindings copy complete subtrees
 when they can establish the end of the data. Otherwise they rebuild from the
